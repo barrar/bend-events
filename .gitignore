@@ -1,0 +1,23 @@
+.dart_tool/
+.flutter-plugins-dependencies
+.idea/
+build/
+.cloudflare/
+.wrangler/
+node_modules/
+.cache/
+*.iml
+
+# Regenerate the public feed before building or previewing.
+/web/data/events.v1.json
+/web/data/events.v1.json.next
+
+# Keep local and deployment credentials outside Git.
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+*.pem
+*.key
+*.p12
+*.pfx

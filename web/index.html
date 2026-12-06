@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <base href="$FLUTTER_BASE_HREF">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f5ef">
+  <meta name="description" content="Find live music, comedy, and community events in Bend, Oregon.">
+  <link rel="icon" type="image/png" href="icon.png">
+  <title>Bend Events</title>
+  <style>
+    body { margin: 0; background: #f6f5ef; color: #18362e; font: 500 1rem system-ui, sans-serif; }
+    #loading { position: fixed; inset: 0; display: grid; place-items: center; }
+  </style>
+</head>
+<body>
+  <div id="loading" role="status">Loading Bend Events…</div>
+  <noscript>Bend Events needs JavaScript to open the calendar.</noscript>
+  <script>
+    window.addEventListener('flutter-first-frame', () => document.getElementById('loading').remove(), {once: true});
+  </script>
+  <script src="flutter_bootstrap.js" async></script>
+</body>
+</html>

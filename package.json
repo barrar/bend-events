@@ -1,0 +1,7 @@
+{
+  "name": "bend-events",
+  "private": true,
+  "devDependencies": {
+    "cf": "1.0.0-rc.6"
+  }
+}
