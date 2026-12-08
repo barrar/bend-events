@@ -13,10 +13,15 @@ flowchart LR
     Cloudflare --> Browser[Browser calendar and filters]
 ```
 
-1. `tool/import_events.dart` defines the source registry. It fetches public calendars over HTTPS in small batches. It reads structured event markup, iCalendar feeds, and publisher-specific HTML or JSON. Additional adapters live in `tool/calendars.dart`.
-2. The importer limits coverage to Bend, normalizes venue aliases using `lib/venues.dart`, extracts dates and ticket information, and drops occurrences that have already ended. Where available, it distinguishes doors from showtime.
-3. Duplicate detection considers the local occurrence date, normalized title and venue, timing, and publisher or ticket identity. The importer favors authoritative details and retains supporting source links. Distinct showtimes stay separate. It then identifies recurring series and applies editorial rules for everyday listings. [Curation rules and reviewed examples](../EVENT_CURATION.md)
-4. The importer writes a versioned feed and a recovery snapshot. The Flutter app downloads the feed from the same origin and applies filters in the browser. There is no database, app server, visitor login, or upstream request per page view.
+The Dart importer collects public listings and saves each publisher’s upcoming records. It normalizes those records, reviews duplicate occurrences and categories, and writes a versioned feed. The Flutter app reads the static feed from the same origin and applies filters in the browser. [End-to-end event pipeline](EVENT_PIPELINE.md)
+
+### AI-assisted concert listings
+
+Bandsintown and JamBase use Workers AI to extract display titles and select from published ticket offers before their records enter the shared review. Publisher data supplies the facts used in the feed. [Concert extraction and validation](EVENT_PIPELINE.md#concert-extraction-with-workers-ai)
+
+### Calendar-wide AI review
+
+The shared import stage uses Workers AI to review plausible duplicate pairs and assign final categories and everyday visibility. The importer verifies the model’s decisions and preserves the previous feed when review fails. Workers AI runs during refreshes and the published app serves static assets. [Deduplication](EVENT_PIPELINE.md#3-deduplicate-occurrences) · [Categorization](EVENT_PIPELINE.md#4-categorize-events-and-decide-default-visibility)
 
 ## Technology stack
 
@@ -31,16 +36,17 @@ flowchart LR
 | `crypto` | Hashed event identifiers for normalized source records. |
 | Bash and Node.js | `tool/build_web.sh` compiles the app. `tool/cache_headers.mjs` uses the Flutter build manifest to assign cache headers to content-hashed files. |
 | Cloudflare Workers static assets and the `cf` CLI | Hosting and manual deployment of `build/web/`. `cloudflare.config.ts` provides the Worker name and compatibility date. `package-lock.json` pins the CLI. |
+| Cloudflare Workers AI | Concert extraction, duplicate review, and category decisions through the `cf` CLI during import. The model uses public listings as evidence and runs outside the static web app. |
 | `flutter_test` and `flutter_lints` | Regression tests and static analysis. The tests in `test/calendar_test.dart` cover calendar and importer behavior. |
 
 ## Feed and local dates
 
-The feed is served at `/data/events.v1.json`. The top level has `version`, `generatedAt`, `timezone`, `events`, and `sources`. The reader in `lib/events.dart` requires version `1`.
+The feed is served at `/data/events.v1.json`. The top level has `version`, `generatedAt`, `timezone`, `events`, and `sources`. The reader in `lib/events.dart` requires version `1`. The `generatedAt` timestamp comes from the importer and identifies the freshness of the deployed snapshot.
 
 | Data | Representation |
 | --- | --- |
 | Occurrence | `id`, `title`, `venue`, `date`, `categories`, and publisher `url`. Optional fields include `address`, `sourceUrls`, `lastDate`, and `allDay`. |
-| Timing | `date` and inclusive `lastDate` are `YYYY-MM-DD` in Bend. `start` and `end` are UTC timestamps. The client displays local time using `America/Los_Angeles`, including daylight saving changes. |
+| Timing | `date` and inclusive `lastDate` are `YYYY-MM-DD` in Bend. `start` and `end` are UTC timestamps. The `doorTime` flag identifies a doors time. The client displays local time using `America/Los_Angeles`, including daylight saving changes. |
 | Tickets | `ticketUrl`, `admission`, `price`, and `status` when supplied. Admission can be Free, Paid, or Unknown. Ticket actions are shown for scheduled events with a valid HTTPS ticket link. |
 | Visibility | `recurring` and `routineOrPromotional` are independent flags. Missing flags default to false. |
 | Source health | Each source reports its ID, name, URL, status, and occurrence count. `lastSuccess` is present when a successful fetch is known. |

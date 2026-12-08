@@ -60,6 +60,9 @@ List<Event> schemaEvents(Source source, Document doc) {
         allDay: allDay,
         address: addressText,
         status: _status((item['eventStatus'] ?? '').toString()),
+        publisherSummary: item['description'] is String
+            ? html.parseFragment(item['description'] as String).text
+            : null,
         hint: (item['@type'] ?? '')
             .toString()
             .replaceAll('MusicEvent', 'live music')
@@ -257,6 +260,7 @@ Future<List<Event>> _weekly(
           start: start,
           end: end,
           hint: kinds,
+          publisherSummary: _text(card, '.fdn-teaser-description'),
           address: address,
           price: _price(_text(card, '.fdn-event-teaser-price')),
           status: _status(title),
@@ -425,6 +429,7 @@ Event? _buzzCard(Source source, Element card) {
     start: start,
     end: end,
     hint: _text(card, 'div p.text-xs.text-muted'),
+    publisherSummary: _text(card, '.event-description'),
     allDay: time.toLowerCase() == 'all day',
     price: _price(_text(card, 'h3 + span')),
     status: _status(title),
@@ -838,17 +843,17 @@ List<Event> _bands(Source source, Document doc, DateTime today) {
   return events;
 }
 
-Future<List<Event>> _batches<T>(
+Future<List<R>> _batches<T, R>(
   List<T> items,
   int size,
-  Future<List<Event>> Function(T) read,
+  Future<List<R>> Function(T) read,
 ) async {
-  final events = <Event>[];
+  final results = <R>[];
   for (var i = 0; i < items.length; i += size) {
-    final results = await Future.wait(items.skip(i).take(size).map(read));
-    events.addAll(results.expand((list) => list));
+    final batch = await Future.wait(items.skip(i).take(size).map(read));
+    results.addAll(batch.expand((list) => list));
   }
-  return events;
+  return results;
 }
 
 typedef _PublishedTickets = ({String? href, String? price});

@@ -46,6 +46,7 @@ class Event {
     this.status = 'Scheduled',
     this.sourceUrls = const [],
     this.address,
+    this.publisherSummary,
     this.doorTime = false,
     this.recurring = false,
     this.routineOrPromotional = false,
@@ -71,13 +72,14 @@ class Event {
         .map(Uri.parse)
         .toList(),
     address: json['address'] as String?,
+    publisherSummary: json['publisherSummary'] as String?,
     doorTime: json['doorTime'] == true,
     recurring: json['recurring'] == true,
     routineOrPromotional: json['routineOrPromotional'] == true,
   );
 
   final String id, title, venue, admission, status;
-  final String? price, address;
+  final String? price, address, publisherSummary;
   final DateTime date;
   final DateTime? start, end, lastDate;
   final bool allDay, doorTime, recurring, routineOrPromotional;
@@ -114,7 +116,7 @@ class Event {
         : DateFormat('h:mm a').format(tz.TZDateTime.from(time, bendZone));
   }
 
-  Map<String, dynamic> toJson() => {
+  Map<String, dynamic> toJson({bool includePublisherSummary = true}) => {
     'id': id,
     'title': title,
     'venue': venue,
@@ -132,6 +134,8 @@ class Event {
     if (sourceUrls.isNotEmpty)
       'sourceUrls': sourceUrls.map((uri) => uri.toString()).toList(),
     if (address != null) 'address': address,
+    if (includePublisherSummary && publisherSummary != null)
+      'publisherSummary': publisherSummary,
     if (doorTime) 'doorTime': true,
     if (recurring) 'recurring': true,
     if (routineOrPromotional) 'routineOrPromotional': true,

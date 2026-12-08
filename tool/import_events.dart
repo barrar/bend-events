@@ -12,6 +12,8 @@ import 'package:timezone/data/latest_10y.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 
 part 'calendars.dart';
+part 'ai_concerts.dart';
+part 'ai_calendar.dart';
 
 enum SourceFormat {
   schema,
@@ -30,6 +32,8 @@ enum SourceFormat {
   commonwealth,
   humore,
   bands,
+  bandsintown,
+  jambase,
   reference,
 }
 
@@ -142,6 +146,18 @@ const sources = [
     kind: 'Live music',
   ),
   Source(
+    'bandsintown',
+    'Bandsintown',
+    'https://www.bandsintown.com/c/bend-or',
+    SourceFormat.bandsintown,
+  ),
+  Source(
+    'jambase',
+    'JamBase',
+    'https://www.jambase.com/concerts/us/oregon/concerts-in-bend-area',
+    SourceFormat.jambase,
+  ),
+  Source(
     'ticket',
     'Bend Ticket',
     'https://www.bendticket.com/events/',
@@ -242,9 +258,10 @@ const sources = [
 typedef Json = Map<String, dynamic>;
 
 class CalendarImporter {
-  CalendarImporter(this.client, this.today);
+  CalendarImporter(this.client, this.today, {this.concertModel});
   final http.Client client;
   final DateTime today;
+  final ReviewModel? concertModel;
 
   Future<String> fetch(Uri uri) async {
     if (uri.scheme != 'https') {
@@ -304,6 +321,8 @@ class CalendarImporter {
       SourceFormat.commonwealth => _commonwealth(this, source, doc),
       SourceFormat.humore => _humore(this, source, doc, today),
       SourceFormat.bands => _bands(source, doc, today),
+      SourceFormat.bandsintown ||
+      SourceFormat.jambase => _importAiConcerts(this, source, uri, doc),
       _ => const [],
     };
   }
@@ -311,17 +330,19 @@ class CalendarImporter {
 
 Future<void> main(List<String> arguments) async {
   tz.initializeTimeZones();
-  if (arguments.isNotEmpty && arguments.length != 2) {
+  final reviewSnapshot = arguments.firstOrNull == '--review-snapshot';
+  final paths = reviewSnapshot ? arguments.skip(1).toList() : arguments;
+  if (paths.isNotEmpty && paths.length != 2) {
     stderr.writeln(
-      'Usage: dart run tool/import_events.dart [feed-path snapshot-path]',
+      'Usage: dart run tool/import_events.dart [--review-snapshot] [feed-path snapshot-path]',
     );
     exitCode = 64;
     return;
   }
-  final feedPath = arguments.isEmpty ? 'web/data/events.v1.json' : arguments[0];
-  final snapshotPath = arguments.isEmpty
+  final feedPath = paths.isEmpty ? 'web/data/events.v1.json' : paths[0];
+  final snapshotPath = paths.isEmpty
       ? '.cache/events-sources.v1.json'
-      : arguments[1];
+      : paths[1];
   final oldSnapshot = File(snapshotPath);
   final previous = oldSnapshot.existsSync()
       ? (jsonDecode(oldSnapshot.readAsStringSync()) as Json)
@@ -343,29 +364,41 @@ Future<void> main(List<String> arguments) async {
           var status = 'reference';
           if (source.format != SourceFormat.reference) {
             final prior = previous[source.id] as Json?;
-            try {
-              records = await importer.read(source);
-              if (records.isEmpty &&
-                  prior != null &&
-                  (prior['events'] as List)
-                      .cast<Json>()
-                      .map(Event.fromJson)
-                      .any((event) => !event.finalDay.isBefore(today))) {
-                throw const FormatException(
-                  'Expected events disappeared from the calendar',
-                );
-              }
-              lastSuccess = now;
-              status = 'current';
-            } catch (error) {
-              stderr.writeln('${source.name}: $error');
-              status = prior == null ? 'unavailable' : 'stale';
+            final saved = (prior?['events'] as List? ?? const [])
+                .cast<Json>()
+                .map(Event.fromJson)
+                .where((event) => !event.finalDay.isBefore(today))
+                .toList();
+            if (reviewSnapshot) {
+              status =
+                  prior?['status'] as String? ??
+                  (prior == null ? 'unavailable' : 'stale');
               if (prior != null) {
                 lastSuccess = parseInstant(prior['lastSuccess']);
-                records = (prior['events'] as List)
-                    .cast<Json>()
-                    .map(Event.fromJson)
-                    .toList();
+                records = saved;
+              }
+            } else {
+              try {
+                records = await importer.read(source);
+                if (records.isEmpty && saved.isNotEmpty) {
+                  throw const FormatException(
+                    'Expected events disappeared from the calendar',
+                  );
+                }
+                if (publisherReadLooksIncomplete(records, saved)) {
+                  throw const FormatException(
+                    'Publisher repeated pages and returned fewer distinct occurrences',
+                  );
+                }
+                lastSuccess = now;
+                status = 'current';
+              } catch (error) {
+                stderr.writeln('${source.name}: $error');
+                status = prior == null ? 'unavailable' : 'stale';
+                if (prior != null) {
+                  lastSuccess = parseInstant(prior['lastSuccess']);
+                  records = saved;
+                }
               }
             }
           }
@@ -390,6 +423,7 @@ Future<void> main(List<String> arguments) async {
         if (lastSuccess != null) {
           snapshot[source.id] = {
             'lastSuccess': lastSuccess.toIso8601String(),
+            'status': status,
             'events': records.map((e) => e.toJson()).toList(),
           };
         }
@@ -400,14 +434,13 @@ Future<void> main(List<String> arguments) async {
   } finally {
     client.close();
   }
-  final merged = mergeEvents(events);
   final hasCoreVenues = ['volcanic', 'midtown'].every(
     (id) => health.any(
       (source) => source['id'] == id && (source['count'] as int) > 0,
     ),
   );
-  if (successes == 0 ||
-      merged.isEmpty ||
+  if ((!reviewSnapshot && successes == 0) ||
+      events.isEmpty ||
       (!File(feedPath).existsSync() && !hasCoreVenues)) {
     stderr.writeln(
       'The refresh could not validate an initial calendar. The previous feed is intact.',
@@ -415,20 +448,46 @@ Future<void> main(List<String> arguments) async {
     exitCode = 1;
     return;
   }
-  _writeFile(snapshotPath, jsonEncode(snapshot));
+  if (!reviewSnapshot) _writeFile(snapshotPath, jsonEncode(snapshot));
+  final List<Event> merged;
+  try {
+    merged = await reviewCalendar(events);
+    if (merged.isEmpty ||
+        merged.map((event) => event.id).toSet().length != merged.length) {
+      throw const FormatException(
+        'The reviewed calendar has empty or duplicate event records',
+      );
+    }
+  } catch (error) {
+    stderr.writeln(
+      'Calendar review stopped: $error. The previous feed is intact.',
+    );
+    exitCode = 1;
+    return;
+  }
   _writeFile(
     feedPath,
     jsonEncode({
       'version': 1,
       'generatedAt': now.toIso8601String(),
       'timezone': 'America/Los_Angeles',
-      'events': merged.map((e) => e.toJson()).toList(),
+      'events': merged
+          .map((e) => e.toJson(includePublisherSummary: false))
+          .toList(),
       'sources': health,
     }),
   );
   stdout.writeln(
     'Published ${merged.length} upcoming occurrences from ${health.where((s) => s['count'] != 0).length} sources.',
   );
+}
+
+bool publisherReadLooksIncomplete(List<Event> fresh, List<Event> saved) {
+  if (fresh.length < 30 || saved.isEmpty) return false;
+  final unique = fresh.map((event) => event.id).toSet().length;
+  final previouslyUnique = saved.map((event) => event.id).toSet().length;
+  final repeats = fresh.length - unique;
+  return repeats * 6 > fresh.length && unique * 10 < previouslyUnique * 9;
 }
 
 void _writeFile(String path, String data) {
@@ -646,12 +705,15 @@ Event? _event(
   DateTime? end,
   DateTime? lastDate,
   String hint = '',
+  String? publisherSummary,
   String? price,
   String? address,
   String status = 'Scheduled',
   bool allDay = false,
   bool doorTime = false,
   bool recurring = false,
+  List<String>? categories,
+  bool routineOrPromotional = false,
 }) {
   if (date == null || tidy(title).isEmpty || tidy(venue).isEmpty) return null;
   final sourceUrl = Uri.parse(source.url);
@@ -659,6 +721,7 @@ Event? _event(
   if (url.scheme != 'https' && url.scheme != 'http') return null;
   final ticketUrl = _ticketLink(sourceUrl, ticketHref);
   final actualVenue = canonicalVenue(tidy(venue));
+  final summary = tidy(publisherSummary);
   final endDay =
       lastDate ??
       (end == null
@@ -680,17 +743,19 @@ Event? _event(
     url: url,
     ticketUrl: ticketUrl,
     sourceUrls: [sourceUrl],
-    categories: _kinds(title, hint, source.kind),
+    categories: categories ?? _kinds(title, hint, source.kind),
     start: start,
     end: end,
     lastDate: endDay != null && endDay.isAfter(date) ? endDay : null,
     address: address ?? source.address,
+    publisherSummary: summary.isEmpty ? null : _excerpt(summary, 450),
     price: price,
     admission: _admission(price),
     allDay: allDay,
     status: status,
     doorTime: doorTime,
     recurring: recurring,
+    routineOrPromotional: routineOrPromotional,
   );
 }
 
@@ -750,6 +815,9 @@ String _titleKey(Event event) => _normalized(
 String _occurrenceTitle(Event event) {
   final title = _titleKey(event).replaceAll(RegExp(r'\band\b'), ' ');
   final key = title.replaceAll(RegExp(r'\s+'), ' ').trim();
+  final reviewed =
+      _reviewedConcertTitles[(dayKey(event.date), event.venue, key)];
+  if (reviewed != null) return reviewed;
   if (canonicalVenue(event.venue) == "Schilling's Garden Market" &&
       (key == 'schilling s garden market 2026 makers market' ||
           key == 'schilling s holiday makers market')) {
@@ -803,6 +871,7 @@ bool _sharesEventLink(Event a, Event b) {
 }
 
 const _midtownRooms = {'Midtown Ballroom', 'Domino Room', 'The Annex'};
+const _concertAggregatorHosts = {'bandsintown.com', 'jambase.com'};
 
 int _matchScore(Event a, Event b) {
   final sameVenue = _normalized(a.venue) == _normalized(b.venue);
@@ -811,6 +880,8 @@ int _matchScore(Event a, Event b) {
   final bTitle = _occurrenceTitle(b);
   final sameTitle = aTitle == bTitle;
   final sameLink = _sharesEventLink(a, b);
+  final aTime = a.start;
+  final bTime = b.start;
   final officialMidtown =
       sourcesDiffer &&
       _midtownRooms.contains(a.venue) &&
@@ -827,15 +898,26 @@ int _matchScore(Event a, Event b) {
         a.venue == 'Volcanic Theatre Pub' &&
         aTitle.contains('billy wayne davis') &&
         bTitle.contains('billy wayne davis');
+    final matchingBilling =
+        sameVenue &&
+        sourcesDiffer &&
+        (_concertAggregatorHosts.contains(_sourceHost(a)) ||
+            _concertAggregatorHosts.contains(_sourceHost(b))) &&
+        aTime != null &&
+        bTime != null &&
+        (aTime == bTime ||
+            (a.doorTime != b.doorTime &&
+                aTime.difference(bTime).inMinutes.abs() <= 90)) &&
+        shorter.length >= 4 &&
+        ' $longer '.contains(' $shorter ');
     if (!sameLink &&
         !samePerformer &&
+        !matchingBilling &&
         (shorter.length < 12 || !longer.startsWith('$shorter '))) {
       return 0;
     }
   }
 
-  final aTime = a.start;
-  final bTime = b.start;
   if (aTime == null || bTime == null) {
     return sameVenue && sameTitle ? 1 : 0;
   }
@@ -856,7 +938,21 @@ int _matchScore(Event a, Event b) {
 }
 
 // These publisher-verified adjustments apply to specific dated occurrences.
-const _reviewedTimeOverrides = {
+const _reviewedConcertTitles = {
+  ('2026-12-10', 'Tower Theatre', 'jenner fox band john prine christmas'):
+      'a john prine christmas with jenner fox band',
+  ('2026-12-14', 'The Oxford Hotel', 'patrick lamb s holiday soul'):
+      'holiday soul with patrick lamb',
+  (
+    '2026-12-31',
+    'Volcanic Theatre Pub',
+    'portal assembly presents mimosa goopsteppa peace luis liamlantern bodhi beats',
+  ): 'new years eve w mimosa goopsteppa',
+  ('2027-02-18', 'Midtown Ballroom', 'zoso the ultimate led zeppelin tribute'):
+      'zoso the ultimate led zeppelin experience',
+};
+
+const _reviewedTimeOverrides = <(String, String, String), (String, String?)>{
   (
     '2026-12-07',
     'polaroid photo pressed flower frame',
@@ -865,6 +961,23 @@ const _reviewedTimeOverrides = {
     '2026-12-08T02:30:00Z',
     '2026-12-08T03:30:00Z',
   ),
+  ('2026-12-08', 'that 1 guy', 'Silver Moon Brewing'): (
+    '2026-12-09T02:30:00Z',
+    null,
+  ),
+  ('2026-12-09', 'bl egyptian', 'The Commonwealth Pub'): (
+    '2026-12-10T04:00:00Z',
+    null,
+  ),
+  ('2026-12-11', 'buku', 'Volcanic Theatre Pub'): (
+    '2026-12-12T04:00:00Z',
+    null,
+  ),
+  ('2026-12-12', 'eric leadbetter band', 'Silver Moon Brewing'): (
+    '2026-12-13T03:00:00Z',
+    null,
+  ),
+  ('2027-02-16', 'eddie 9v', 'Tower Theatre'): ('2027-02-17T03:30:00Z', null),
 };
 
 Event _canonicalOccurrence(Event event) {
@@ -881,11 +994,15 @@ Event _canonicalOccurrence(Event event) {
     ...event.toJson(),
     'venue': patagoniaPremiere ? 'Volcanic Theatre Pub' : venue,
     if (patagoniaPremiere) ...{'doorTime': true, 'address': null},
-    if (time != null) ...{'start': time.$1, 'end': time.$2, 'doorTime': false},
+    if (time != null) ...{
+      'start': time.$1,
+      if (time.$2 != null) 'end': time.$2,
+      'doorTime': false,
+    },
   });
 }
 
-List<Event> mergeEvents(Iterable<(Event, int)> records) {
+List<(Event, int)> _mergeListings(Iterable<(Event, int)> records) {
   final ordered =
       [
         for (final (event, authority) in records)
@@ -916,58 +1033,67 @@ List<Event> mergeEvents(Iterable<(Event, int)> records) {
       continue;
     }
     final index = matches.single;
-    final (existing, existingAuthority) = bucket[index];
-    final (primary, secondary) = authority > existingAuthority
-        ? (event, existing)
-        : (existing, event);
-    final timed =
-        primary.start == null ||
-            (primary.doorTime && !secondary.doorTime && secondary.start != null)
-        ? secondary
-        : primary;
-    final kinds = {...primary.categories, ...secondary.categories};
-    if (kinds.length > 1) kinds.remove('Other');
-    if (primary.categories.first == 'Comedy' &&
-        !primary.categories.contains('Live music')) {
-      kinds.remove('Live music');
-    }
-    bucket[index] = (
-      Event(
-        id: primary.id,
-        title: primary.title,
-        venue: primary.venue,
-        date: primary.date,
-        categories: kinds.toList(),
-        url: primary.url,
-        ticketUrl: primary.ticketUrl ?? secondary.ticketUrl,
-        start: timed.start,
-        end: timed.end ?? primary.end ?? secondary.end,
-        lastDate: timed.lastDate ?? primary.lastDate ?? secondary.lastDate,
-        allDay: primary.allDay || secondary.allDay,
-        price: primary.price ?? secondary.price,
-        admission: primary.admission == 'Unknown'
-            ? secondary.admission
-            : primary.admission,
-        status: primary.status == 'Scheduled'
-            ? secondary.status
-            : primary.status,
-        sourceUrls: {
-          ...primary.sourceUrls,
-          secondary.url,
-          ...secondary.sourceUrls,
-        }.toList(),
-        address: primary.address ?? secondary.address,
-        doorTime: timed.doorTime,
-        recurring: primary.recurring || secondary.recurring,
-        routineOrPromotional:
-            primary.routineOrPromotional || secondary.routineOrPromotional,
-      ),
-      authority > existingAuthority ? authority : existingAuthority,
-    );
+    bucket[index] = _combineListings(bucket[index], (event, authority));
   }
-  final merged = _classifyListings(
-    buckets.values.expand((list) => list.map((record) => record.$1)),
+  return buckets.values.expand((list) => list).toList();
+}
+
+(Event, int) _combineListings((Event, int) first, (Event, int) second) {
+  final (existing, existingAuthority) = first;
+  final (event, authority) = second;
+  final (primary, secondary) = authority > existingAuthority
+      ? (event, existing)
+      : (existing, event);
+  final timed =
+      primary.start == null ||
+          (primary.doorTime && !secondary.doorTime && secondary.start != null)
+      ? secondary
+      : primary;
+  final kinds = {...primary.categories, ...secondary.categories};
+  if (kinds.length > 1) kinds.remove('Other');
+  if (primary.categories.first == 'Comedy' &&
+      !primary.categories.contains('Live music')) {
+    kinds.remove('Live music');
+  }
+  return (
+    Event(
+      id: primary.id,
+      title: primary.title,
+      venue: primary.venue,
+      date: primary.date,
+      categories: kinds.toList(),
+      url: primary.url,
+      ticketUrl: primary.ticketUrl ?? secondary.ticketUrl,
+      start: timed.start,
+      end: timed.end ?? primary.end ?? secondary.end,
+      lastDate: timed.lastDate ?? primary.lastDate ?? secondary.lastDate,
+      allDay: timed.start == null && (primary.allDay || secondary.allDay),
+      price: primary.price ?? secondary.price,
+      admission: primary.admission == 'Unknown'
+          ? secondary.admission
+          : primary.admission,
+      status: primary.status == 'Scheduled' ? secondary.status : primary.status,
+      sourceUrls: {
+        ...primary.sourceUrls,
+        secondary.url,
+        ...secondary.sourceUrls,
+      }.toList(),
+      address: primary.address ?? secondary.address,
+      publisherSummary: primary.publisherSummary ?? secondary.publisherSummary,
+      doorTime: timed.doorTime,
+      recurring: primary.recurring || secondary.recurring,
+      routineOrPromotional:
+          primary.routineOrPromotional || secondary.routineOrPromotional,
+    ),
+    authority > existingAuthority ? authority : existingAuthority,
   );
+}
+
+List<Event> mergeEvents(Iterable<(Event, int)> records) => _sortCalendar(
+  _classifyListings(_mergeListings(records).map((entry) => entry.$1)),
+);
+
+List<Event> _sortCalendar(List<Event> merged) {
   return merged..sort((a, b) {
     final byDate = a.date.compareTo(b.date);
     if (byDate != 0) return byDate;
@@ -978,7 +1104,10 @@ List<Event> mergeEvents(Iterable<(Event, int)> records) {
   });
 }
 
-List<Event> _classifyListings(Iterable<Event> events) {
+List<Event> _classifyListings(
+  Iterable<Event> events, {
+  bool inferRoutine = true,
+}) {
   final seriesDates = <(String, String), Set<DateTime>>{};
   final recurringSeries = <(String, String)>{};
   (String, String) key(Event event) =>
@@ -1001,7 +1130,8 @@ List<Event> _classifyListings(Iterable<Event> events) {
   return events.map((event) {
     final recurring = event.recurring || recurringSeries.contains(key(event));
     final routineOrPromotional =
-        event.routineOrPromotional || _isRoutineOrPromotional(event, recurring);
+        event.routineOrPromotional ||
+        (inferRoutine && _isRoutineOrPromotional(event, recurring));
     if (recurring == event.recurring &&
         routineOrPromotional == event.routineOrPromotional) {
       return event;

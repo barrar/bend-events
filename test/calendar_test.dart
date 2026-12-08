@@ -1,6 +1,10 @@
+import 'dart:convert';
+
 import 'package:bend_events/events.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:html/parser.dart' as html;
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:timezone/data/latest_10y.dart' as tz;
 
 import '../tool/import_events.dart';
@@ -71,6 +75,132 @@ void main() {
     expect(event.categories, contains('Comedy'));
   });
 
+  test(
+    'JamBase sends Bend concerts to AI and keeps publisher ticket facts',
+    () async {
+      final source = sources.firstWhere((source) => source.id == 'jambase');
+      final calendar = Uri.parse(source.url);
+      String listing(String city) =>
+          '''
+      <script type="application/ld+json">
+      {"@type":"MusicEvent","name":"The Quartet - $city - Silver Moon Brewing",
+        "url":"https://www.jambase.com/show/quartet-$city",
+        "startDate":"2027-01-16","doorTime":"19:00:00",
+        "location":{"name":"Silver Moon Brewing Company","address":{
+          "addressLocality":"$city","addressRegion":"OR"}},
+        "offers":[{"url":"https://example.com/tickets/quartet",
+          "price":"24.50","priceCurrency":"USD"}]}
+      </script>
+    ''';
+      final client = MockClient((request) async {
+        if (request.url == calendar) {
+          return http.Response('''
+          <link rel="next" href="${calendar.path}/page/2">
+          ${listing('Sisters')}
+        ''', 200);
+        }
+        expect(request.url.path, '${calendar.path}/page/2');
+        return http.Response(listing('Bend'), 200);
+      });
+      addTearDown(client.close);
+      final importer = CalendarImporter(
+        client,
+        DateTime.utc(2027, 1, 1),
+        concertModel: (request) async {
+          final input = jsonDecode(
+            (request['messages'] as List).last['content'] as String,
+          );
+          expect(input['events'], hasLength(1));
+          expect(input['events'][0]['title'], contains('Bend'));
+          return {
+            'events': [
+              {
+                'index': 0,
+                'title': 'The Quartet',
+                'category': 'Live music',
+                'everyday': false,
+                'offer': 0,
+              },
+            ],
+          };
+        },
+      );
+      final event = (await importer.read(source)).single;
+      expect(event.title, 'The Quartet');
+      expect(event.venue, 'Silver Moon Brewing');
+      expect(event.price, r'$24.50');
+      expect(event.ticketUrl?.path, '/tickets/quartet');
+      expect(event.timeLabel(event.date), '7:00 PM');
+      expect(event.doorTime, isTrue);
+      expect(event.allDay, isFalse);
+
+      Event venueShow(String id, int minutes) => Event.fromJson({
+        ...event.toJson(),
+        'id': id,
+        'title': 'An Evening with The Quartet and Guests',
+        'start': event.start!.add(Duration(minutes: minutes)).toIso8601String(),
+        'url': 'https://example.com/shows/$id',
+        'ticketUrl': null,
+        'sourceUrls': ['https://example.com/events'],
+        'doorTime': false,
+      });
+      final merged = mergeEvents([
+        (event, 1),
+        (venueShow('early', 30), 4),
+        (venueShow('late', 180), 4),
+      ]);
+      expect(merged.map((show) => show.id), ['early', 'late']);
+      expect(merged.first.ticketUrl, event.ticketUrl);
+    },
+  );
+
+  test(
+    'Bandsintown verifies detail addresses and rejects invented offer slots',
+    () async {
+      final source = sources.firstWhere((source) => source.id == 'bandsintown');
+      final client = MockClient((request) async {
+        final listing = request.url.path.startsWith('/c/');
+        final address = listing
+            ? '{}'
+            : '{"addressLocality":"Bend","addressRegion":"OR"}';
+        return http.Response('''
+        <script type="application/ld+json">
+        {"@type":"MusicEvent","name":"The Quartet @ Silver Moon Brewing",
+          "url":"https://www.bandsintown.com/e/12345",
+          "startDate":"2027-01-16T19:00:00",
+          "location":{"name":"Silver Moon Brewing","address":$address}}
+        </script>
+        <script>window.__data={"eventView":{"body":{"eventInfoContainer":{
+          "eventInfo":{"eventTitle":"Quartet Live"}}
+        }}}</script>
+      ''', 200);
+      });
+      addTearDown(client.close);
+      final importer = CalendarImporter(
+        client,
+        DateTime.utc(2027, 1, 1),
+        concertModel: (request) async {
+          final input = jsonDecode(
+            (request['messages'] as List).last['content'] as String,
+          );
+          expect(input['events'][0]['title'], 'Quartet Live');
+          return {
+            'events': [
+              {
+                'index': 0,
+                'title': 'Quartet Live',
+                'category': 'Live music',
+                'everyday': false,
+                'offer': 0,
+              },
+            ],
+          };
+        },
+      );
+      await expectLater(importer.read(source), throwsFormatException);
+    },
+  );
+
   test('show listings merge but distinct performances and multi-day events survive', () {
     final day = DateTime.utc(2026, 11, 29);
     final time = DateTime.utc(2026, 11, 29, 20);
@@ -110,6 +240,200 @@ void main() {
     expect(events.first.occursOn(nextDay(day)), isTrue);
     expect(events.first.timeLabel(nextDay(day)), 'Ongoing');
     expect(events.first.occursOn(nextDay(nextDay(day))), isFalse);
+  });
+
+  test(
+    'calendar AI merges alternate titles and replaces inherited categories',
+    () async {
+      final day = DateTime.utc(2026, 12, 8);
+      final start = DateTime.utc(2026, 12, 9, 3);
+      Event show(
+        String id,
+        String title,
+        String venue,
+        String host, {
+        DateTime? at,
+      }) => Event(
+        id: id,
+        title: title,
+        venue: venue,
+        date: day,
+        start: at ?? start,
+        categories: const ['Comedy'],
+        url: Uri.https(host, '/event/$id'),
+      );
+      final events = await reviewCalendar(
+        [
+          (
+            show(
+              'official',
+              'Michelle Van Handel – Tuesday Night Jazz',
+              'Pub',
+              'venue.example',
+            ),
+            4,
+          ),
+          (
+            show(
+              'copy',
+              'Jazz with Michelle Van Handel Quartet',
+              'Pub',
+              'calendar.example',
+            ),
+            1,
+          ),
+          (
+            show(
+              'later',
+              'Michelle Van Handel – Tuesday Night Jazz',
+              'Pub',
+              'venue.example',
+              at: start.add(const Duration(hours: 2)),
+            ),
+            4,
+          ),
+          (show('karaoke', 'Karaoke', 'Other bar', 'calendar.example'), 1),
+        ],
+        model: (request) async {
+          final messages = request['messages'] as List;
+          final input = jsonDecode(messages.last['content'] as String);
+          final rows = input['listings'] as List;
+          if (input['categories'] == null) {
+            expect(rows, hasLength(1));
+            return {
+              'reviews': [
+                [0, true],
+              ],
+            };
+          }
+          return {
+            'reviews': [
+              for (final row in rows)
+                row[1][0] == 'Karaoke'
+                    ? [
+                        row[0],
+                        ['Community'],
+                        true,
+                      ]
+                    : [
+                        row[0],
+                        ['Live music'],
+                        true,
+                      ],
+            ],
+          };
+        },
+      );
+      expect(events.map((e) => e.id).toSet(), {'official', 'later', 'karaoke'});
+      expect(
+        events.firstWhere((e) => e.id == 'official').sourceUrls,
+        contains(Uri.https('calendar.example', '/event/copy')),
+      );
+      expect(
+        events.where((e) => e.categories.contains('Live music')),
+        hasLength(2),
+      );
+      expect(
+        events
+            .where((e) => e.categories.contains('Live music'))
+            .every((e) => !e.routineOrPromotional),
+        isTrue,
+      );
+      final karaoke = events.firstWhere((e) => e.id == 'karaoke');
+      expect(karaoke.categories, ['Community']);
+      expect(karaoke.routineOrPromotional, isTrue);
+    },
+  );
+
+  test('calendar AI rejects missing or invented category decisions', () async {
+    final event = Event(
+      id: 'event',
+      title: 'Football watch party',
+      venue: 'Sports bar',
+      date: DateTime.utc(2026, 12, 8),
+      categories: const ['Live music'],
+      url: Uri.https('example.com', '/event/football'),
+    );
+    for (final reviews in [
+      [],
+      [
+        [
+          0,
+          ['Invented category'],
+          false,
+        ],
+      ],
+    ]) {
+      await expectLater(
+        reviewCalendar([(event, 1)], model: (_) async => {'reviews': reviews}),
+        throwsFormatException,
+      );
+    }
+  });
+
+  test('an AI match needs evidence beyond a shared venue and time', () async {
+    Event workshop(String title, String host) => Event(
+      id: title,
+      title: title,
+      venue: 'Central Library',
+      date: DateTime.utc(2026, 12, 10),
+      start: DateTime.utc(2026, 12, 11),
+      categories: const ['Arts & culture'],
+      url: Uri.https(host, '/events/workshop'),
+    );
+    final events = await reviewCalendar(
+      [
+        (workshop('Greeting Card Making Workshop', 'source.example'), 1),
+        (workshop('Open Studio', 'calendar.example'), 1),
+      ],
+      model: (request) async {
+        final input = jsonDecode(
+          (request['messages'] as List).last['content'] as String,
+        );
+        return {
+          'reviews': [
+            for (final row in input['listings'] as List)
+              input['categories'] == null
+                  ? [row[0], true]
+                  : [
+                      row[0],
+                      ['Arts & culture'],
+                      false,
+                    ],
+          ],
+        };
+      },
+    );
+    expect(events, hasLength(2));
+  });
+
+  test('repeated publisher pages fall back only when coverage drops', () {
+    final saved = List.generate(
+      40,
+      (id) => Event(
+        id: '$id',
+        title: 'Event $id',
+        venue: 'Bend',
+        date: DateTime.utc(2026, 12, 12),
+        categories: const ['Community'],
+        url: Uri.https('example.com', '/events/$id'),
+      ),
+    );
+    expect(
+      publisherReadLooksIncomplete([
+        ...saved.take(30),
+        ...saved.take(15),
+      ], saved),
+      isTrue,
+    );
+    expect(
+      publisherReadLooksIncomplete([...saved, ...saved.take(15)], saved),
+      isFalse,
+    );
+    expect(
+      publisherReadLooksIncomplete(saved.take(30).toList(), saved),
+      isFalse,
+    );
   });
 
   test('feed round trip preserves the recurrence flag and unknown time', () {

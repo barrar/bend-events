@@ -1,6 +1,6 @@
 # Bend Events
 
-Bend Events is a web calendar for public events in Bend, Oregon. It collects listings from venue calendars, ticket sellers, and local publishers, including Volcanic Theatre Pub and the Midtown Ballroom venues. Visitors can find live music, comedy, and other local events and follow publisher or ticket links. [Live calendar](https://bend-events.xrhnf4gk2xe64hkp.workers.dev/)
+Bend Events is a web calendar for public events in Bend, Oregon. It collects listings from venue calendars, ticket sellers, and local publishers, including Volcanic Theatre Pub, the Midtown Ballroom venues, Bandsintown, and JamBase. Visitors can find live music, comedy, and other local events and follow publisher or ticket links. [Live calendar](https://bend-events.xrhnf4gk2xe64hkp.workers.dev/)
 
 ## Using the calendar
 
@@ -12,12 +12,14 @@ Bend Events is a web calendar for public events in Bend, Oregon. It collects lis
 
 ## Run locally
 
-Install Flutter **3.50.1** with its bundled Dart SDK and use Chrome or Chromium for the web preview. Install Node.js **24.22.0 or a newer 24.x release** with npm for the production build and Cloudflare CLI. Local development and public-source imports require no credentials.
+Install Flutter **3.50.1** with its bundled Dart SDK and use Chrome or Chromium for the web preview. Install Node.js **24.22.0 or a newer 24.x release** with npm for the production build and Cloudflare CLI. Refreshing the calendar requires a Cloudflare account with Workers AI access for duplicate review and categorization.
 
 From the repository root, run these commands.
 
 ```sh
 flutter pub get
+npm ci
+npx cf login
 dart run tool/import_events.dart
 flutter run -d chrome --wasm
 ```
@@ -34,5 +36,6 @@ flutter test
 The live calendar uses a static Cloudflare Worker. Refresh the feed, compile the web bundle, and deploy the two together. A GitHub push updates the source repository. Publishing the live calendar is a separate manual step.
 
 - [Architecture and technology stack](docs/ARCHITECTURE.md)
+- [Event collection, deduplication, categorization, and filtering](docs/EVENT_PIPELINE.md)
 - [Refresh, deployment, and credentials](docs/DEPLOYMENT.md)
-- [Curation rules and future AI processing](EVENT_CURATION.md)
+- [Curation rules and reviewed examples](EVENT_CURATION.md)

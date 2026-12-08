@@ -5,12 +5,12 @@
 | Operation | Access needed |
 | --- | --- |
 | Run the site or build locally | None. The calendar reads a public JSON file from its own origin. |
-| Refresh event data | None. The importer uses public publisher calendars over HTTPS. |
-| Clone or push the private GitHub repository | An authenticated GitHub account or connector with access to this repository and write access for a push. |
+| Refresh and review event listings | An authenticated `cf` profile for an account with Workers AI access. For a token, include Workers AI Read alongside any deployment permissions. The publisher calendars are public. |
+| Clone or push the GitHub repository | Anyone can clone the public repository. A push requires an authenticated GitHub account or connector with write access. |
 | Deploy manually | A Cloudflare account with permission to deploy the `bend-events` Worker. Use `npx cf login` to authenticate the CLI. |
 | Deploy without an interactive login | Set `CLOUDFLARE_API_TOKEN` from your deployment environment’s secret store and `CLOUDFLARE_ACCOUNT_ID` to the target account identifier. Scope the token to that account with Workers Scripts Edit access. |
 
-Keep authentication values in the CLI credential store or the deployment environment. The browser bundle and JSON feed are public, even when the GitHub repository is private. Keep secrets out of both. Local environment files, private key files, generated build directories, the feed, and source snapshots are ignored by Git.
+Keep authentication values in the CLI credential store or the deployment environment. The browser bundle, JSON feed, and GitHub repository are public. Local environment files, private key files, generated build directories, the feed, and source snapshots are ignored by Git.
 
 ## Manual release
 
@@ -30,22 +30,34 @@ npx cf deploy ./build/web
 
 The build script requires an existing feed and writes `build/web/`. The deployment uses that directory as one static release, so the calendar and its feed ship together. `web/_headers` sets cross-origin isolation headers for Skwasm and asks the browser to revalidate the main page, bootstrap, and feed. The build script adds long-lived caching for assets whose filenames include content hashes.
 
-After deployment, open the URL printed by `cf`. Confirm the calendar shows future events, **Sources** reports the intended refresh time, and date and venue filtering works. Open `/data/events.v1.json` on the same origin to verify `generatedAt`. Check a representative event’s price and ticket link against its publisher.
+Before deployment, inspect the importer’s review summary. The duplicate-pair count is the number sent to AI after the initial merge. The additional merge count is the number of occurrences removed by AI review. The classification count is the number of distinct title and venue combinations. A recurring series can contribute several occurrences to the published total.
+
+Check a known duplicate, a pair of distinct showtimes, a categorized event, a routine listing, and a representative ticket and price against the publisher. After deployment, verify the live `/data/events.v1.json` timestamp and check the date and venue filters and **Sources** dialog. [Event pipeline and verification points](EVENT_PIPELINE.md)
 
 ## Updating only the listings
 
 Run the importer, review the source results, and rebuild and deploy the web directory. Browsers pick up the published snapshot when they load the calendar. There is no scheduled import or GitHub-triggered deployment in the current setup.
 
-The importer takes either zero or two positional arguments. To generate a review copy without replacing the default feed or recovery snapshot, run this command.
+The importer takes optional feed and snapshot paths as a pair. Pass temporary paths to review a refresh. Copy the current source snapshot to the temporary path first if the review should use the latest saved publisher records as fallback.
 
 ```sh
 dart run tool/import_events.dart /tmp/bend-events-review.json /tmp/bend-events-sources.json
 ```
 
+To repeat deduplication and categorization on the captured listings, run this command. Cached reviews can be reused, and new or changed batches still require Workers AI.
+
+```sh
+dart run tool/import_events.dart --review-snapshot /tmp/bend-events-review.json /tmp/bend-events-sources.json
+```
+
+Workers AI uses `@cf/mistralai/mistral-small-3.1-24b-instruct` through `cf ai run`. Keep `.cache/concert-ai.v1/` and `.cache/calendar-ai.v1/` between runs to reuse reviews for identical batches. Bandsintown and JamBase fall back to their last source snapshots when concert extraction fails. An incomplete duplicate or category review stops publication and preserves the previous feed. [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+
+To use a connected Cloudflare API session, set `BEND_EVENTS_AI_PREPARE=1` and run the importer against temporary feed and snapshot paths. It writes missing `<hash>.request.json` files in the concert cache and the duplicate and classification subdirectories of the calendar cache. Submit the requests for the pending stage and save each model response object as the corresponding `<hash>.json`. Run collection again after filling missing concert responses so the snapshot includes those newly parsed listings. For the later review stages, rerun with `--review-snapshot` to reuse the captured records. Keep the prepare flag while exporting requests, then remove it to finish generating the feed. Cached responses go through the same validation.
+
 | Source status | Meaning |
 | --- | --- |
-| `current` | The latest refresh read the source successfully. |
-| `stale` | The latest read failed and the importer reused the source’s last successful snapshot. Past occurrences are removed. |
+| `current` | The most recent collection attempt for the source succeeded. |
+| `stale` | The latest read failed or repeated pages reduced distinct coverage, so the importer reused the source’s last successful snapshot. Past occurrences are removed. |
 | `unavailable` | The read failed and no prior source snapshot exists. |
 | `reference` | The source appears as a direct link in the app’s Sources dialog and is not imported. |
 
@@ -58,6 +70,7 @@ On a fresh checkout, the importer requires upcoming records from both Volcanic T
 | The first import fails | Check the source errors in the importer output and retry after the affected core venue calendars are reachable. |
 | The build reports that the feed is missing | Run `dart run tool/import_events.dart` with its default paths before building. |
 | A previously working publisher drops out | Compare the source’s status and latest count. Check its public calendar and update the adapter if its format changed. |
+| Calendar review stops before writing the feed | Check the stage in the error output and confirm Workers AI access or a complete cached response. Rerun review from the captured snapshot after resolving it. |
 | The live calendar still shows an old snapshot | Confirm that `cf deploy` targeted the intended account and Worker. Check `generatedAt` on the deployed feed, then reload the calendar. |
 | The deployment is rejected | Run `npx cf whoami` and check the CLI account, token permissions, and Worker name. |
 
