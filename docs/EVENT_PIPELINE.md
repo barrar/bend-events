@@ -34,7 +34,7 @@ Each adapter uses its own evidence to identify local listings, such as the publi
 
 ### Concert extraction with Workers AI
 
-Bandsintown and JamBase send numbered records with available titles, artists, descriptions, and offers to Workers AI. It returns a display title, preliminary category and everyday flag, and an index selecting an existing offer when available. The importer requires one valid reply per record, checks the title against the published title or performer evidence, and validates the offer index. Dates, times, venue names, prices, and links come from publisher records. The calendar-wide review assigns the final category and visibility. [Concert extraction and validation](../tool/ai_concerts.dart)
+Bandsintown and JamBase send numbered records with available titles, artists, descriptions, and offers to Workers AI. It returns a display title, preliminary category and everyday flag, and an index selecting an existing offer when available. The importer checks the title against the published title or performer evidence. If the offer index is out of range, it uses a sole available offer or leaves the ticket link blank. Dates, times, venue names, prices, and links come from publisher records. The calendar-wide review assigns the final category and visibility. [Concert extraction and validation](../tool/ai_concerts.dart)
 
 ## 2. Normalize and keep a source snapshot
 
@@ -45,30 +45,38 @@ Bandsintown and JamBase send numbered records with available titles, artists, de
 
 The repeated-row check applies when a fresh read contains at least 30 rows and the source has saved records. It flags the read when more than one sixth of the rows repeat an occurrence ID and distinct coverage falls by more than 10 percent compared with the saved upcoming IDs.
 
-The snapshot keeps source records before cross-publisher deduplication. It can contain short publisher summaries used as review evidence. Each source count is the number of upcoming rows admitted from that source before the whole calendar is merged. Adding the counts can therefore give a larger number than the number of published occurrences. The `--review-snapshot` option repeats review from captured records without fetching the publishers again. [Importer and source recovery](../tool/import_events.dart) · [Venue aliases](../lib/venues.dart) · [Refresh commands and source statuses](DEPLOYMENT.md#updating-only-the-listings)
+The snapshot keeps source records before cross-publisher deduplication. It can contain short publisher summaries used as review evidence. Each source count is the number of upcoming rows admitted from that source before the whole calendar is merged. First-party booking records from the previous day can remain in the snapshot as matching evidence. The published feed omits expired occurrences. The `--review-snapshot` option repeats review from captured records without fetching the publishers again. [Importer and source recovery](../tool/import_events.dart) · [Venue aliases](../lib/venues.dart) · [Refresh commands and source statuses](DEPLOYMENT.md#updating-only-the-listings)
+
+Canonical venue names combine known spelling, branding, and address aliases. A street address is accepted as a venue only when it can be matched to a verified place. Unmatched addresses and unnamed location placeholders are dropped. Named rooms at the same address stay distinct. The importer applies these checks to new publisher records and saved snapshots. [Venue rules](../lib/venues.dart)
 
 ## 3. Deduplicate occurrences
 
 ### Match known equivalents
 
-The initial matcher compares listings on the same Bend date. It uses normalized titles and venues, published times, and event or ticket links. It applies narrow, publisher-verified title, venue, and time corrections before matching. Known publisher variants, such as a short artist billing or doors versus showtime, can match when the other evidence supports the same occurrence.
+Before comparing listings by Bend date, the importer checks direct Tixr and Eventbrite booking IDs. Bandsintown can publish that direct booking alongside its own tracking link. An aggregator listing can move to a neighboring date when a unique venue or organizer record uses the same booking, names the act, and matches the room. The previous day’s booking evidence prevents a wrongly dated copy from reappearing after the real show. Separately confirmed showtimes and different bookings remain separate. [Concert adapters](../tool/ai_concerts.dart) · [Booking date reconciliation](../tool/import_events.dart)
+
+The initial matcher then compares listings on the same Bend date using normalized titles and venues, published times, and event or ticket links. It applies narrow, publisher-verified title, venue, and time corrections before matching. Known publisher variants, such as a short artist billing or doors versus showtime, can match when the other evidence supports the same occurrence.
 
 A timed listing with several equally strong matches stays separate. A time-unconfirmed listing with several equally strong matches can serve as a general announcement for confirmed sessions, so the matcher omits that extra row. Candidate selection and time checks keep separate performances with distinct published start times. [Initial matching and dated corrections](../tool/import_events.dart)
 
 ### Review remaining possibilities with AI
 
-1. Compare remaining listings on the same local date when venue names or addresses indicate a plausible match. Shared titles or event links, overlapping title words, and close times can qualify a pair. The AI stage excludes pairs whose known starts are more than 75 minutes apart and pairs with different known starts from the same publisher.
-2. Send Workers AI the pair’s date, titles, venues, times, publisher context, and short summaries when available. The review prompt asks whether the records describe the same occurrence and calls out separate rooms, audiences, sessions, and ambiguous evidence.
-3. Require both an affirmative model decision and corroborating event evidence. That evidence can be an equivalent normalized title, a shared event-specific link, or a meaningful title word found in the other title or summary. Sharing a venue and time alone is insufficient.
-4. Require confirmed matches between every pair in a proposed group. If two reports each match a third report, the importer combines all three only when the first two also match. This protects separately scheduled shows from being joined through a vague listing.
+1. Compare remaining listings on the same local date using venue aliases, normalized street addresses, and event links. Candidate starts can differ by up to two hours, or three hours when one listing marks doors. Separately advertised rooms and showtimes from the same publisher are kept apart.
+2. Resolve corroborated matches first. A group that repeats an official doors time can join the venue’s show when it names the same program and the original records support the match. Send Gemma the remaining pairs with their titles, venue names, times, publisher authority, and short summaries.
+3. Require corroborating event evidence for an affirmative decision. Evidence includes equivalent normalized titles, an event-specific link, substantial title overlap, or a listing that names the other event in its summary.
+4. Check every pair before combining groups. Keep the original publisher records through both passes so a vague report linking two distinct showtimes cannot join them into one.
 
-Both passes use the same merge rules. The higher-authority record supplies the primary identity and publisher link. A confirmed showtime can replace a doors time or fill in a missing time. The importer retains supporting source links and uses the other listing to fill gaps such as ticket information. A reported cancellation or postponement can also update an otherwise scheduled listing. The model supplies a match decision while the merge code applies the source fields. [AI matching and group checks](../tool/ai_calendar.dart) · [Field selection and authority](../tool/import_events.dart)
+Both passes use the same merge rules. The higher-authority record supplies the title and publisher link, and the named room can replace a general complex or city label. A showtime can replace a doors time. When equally authoritative publishers disagree on the start, independent reports agreeing on one time take precedence. The importer retains supporting links, fills gaps in ticket information, and propagates cancellations or postponements. Gemma decides whether listings match. The selected fields come from publisher evidence and verified corrections. [AI matching and group checks](../tool/ai_calendar.dart) · [Field selection and authority](../tool/import_events.dart)
 
-## 4. Categorize events and decide default visibility
+## 4. Screen conflicting roundup listings, then categorize
+
+An entry whose only evidence is the Bands in Bend homepage is excluded when a successfully read venue calendar schedules a different program in the same room at the same time. Event-specific links and supporting publishers preserve independently documented events. The check also applies when reviewing saved source snapshots. [Conflicting lineup check](../tool/ai_calendar.dart)
 
 After deduplication, the importer identifies recurring series. It preserves publisher recurrence and can infer a series when the same title and venue occur on at least three dates with at least 14 days between the first and last. The dated occurrences stay in the feed so users can browse the individual sessions.
 
 Workers AI then classifies each distinct normalized title and venue combination. This lets a recurring series share a classification. The input includes the title, venue, publisher, available summary, and context such as a repeating schedule or descriptive URL path. The result replaces preliminary tags from publisher adapters. Each review must contain one or two supported categories and a separate everyday decision.
+
+For entries categorized as Live music, Gemma picks a single best-fit genre using the bill, title, and available publisher text. The genre is omitted when the evidence is too thin or mixed. Identical model inputs reuse saved decisions across refreshes, even when a listing moves to a different batch. [Genre and category review](../tool/ai_calendar.dart)
 
 | Decision | Effect in the feed |
 | --- | --- |
@@ -95,7 +103,8 @@ The browser downloads the version 1 feed and combines the active filters. An eve
 | Date range | Includes events whose date span overlaps the chosen range, using inclusive endpoints in Bend time. The view starts at today when the range starts earlier or no range is selected. |
 | Search | Matches a trimmed, case-insensitive substring across the displayed title and venue. |
 | Category | Includes an event when any of its assigned categories matches the selection. |
-| Venues | Compares event venues with the selected canonical names. An empty selection includes all venues. |
+| Venues | Compares event venues with the selected canonical names. The picker orders venues by estimated size, followed by upcoming scheduled listings with paid or unpriced ticket links, then total upcoming listings. An empty selection includes all venues. |
+| Minimum venue size | Includes named rooms at or above a rough Small, Medium, or Large estimate. Midtown Ballroom, Volcanic Theatre Pub, and Hayden Homes Amphitheater are Large. Other named venues default to Small when there is no stronger estimate. Any size also includes listings without a specific room. |
 | Price | Filters by the stored Free, Paid, or Unknown admission value. Any price includes all three. |
 | Show everyday listings | Includes routine or promotional records that are hidden in the default view. Other active filters still apply. |
 | Hide recurring events | Excludes recurring occurrences independently of the everyday filter. |

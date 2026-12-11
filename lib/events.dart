@@ -1,6 +1,8 @@
 import 'package:intl/intl.dart';
 import 'package:timezone/timezone.dart' as tz;
 
+import 'venues.dart';
+
 const feedPath = '/data/events.v1.json';
 const categories = [
   'Live music',
@@ -47,6 +49,7 @@ class Event {
     this.sourceUrls = const [],
     this.address,
     this.publisherSummary,
+    this.genre,
     this.doorTime = false,
     this.recurring = false,
     this.routineOrPromotional = false,
@@ -73,13 +76,14 @@ class Event {
         .toList(),
     address: json['address'] as String?,
     publisherSummary: json['publisherSummary'] as String?,
+    genre: json['genre'] as String?,
     doorTime: json['doorTime'] == true,
     recurring: json['recurring'] == true,
     routineOrPromotional: json['routineOrPromotional'] == true,
   );
 
   final String id, title, venue, admission, status;
-  final String? price, address, publisherSummary;
+  final String? price, address, publisherSummary, genre;
   final DateTime date;
   final DateTime? start, end, lastDate;
   final bool allDay, doorTime, recurring, routineOrPromotional;
@@ -136,6 +140,7 @@ class Event {
     if (address != null) 'address': address,
     if (includePublisherSummary && publisherSummary != null)
       'publisherSummary': publisherSummary,
+    if (genre != null) 'genre': genre,
     if (doorTime) 'doorTime': true,
     if (recurring) 'recurring': true,
     if (routineOrPromotional) 'routineOrPromotional': true,
@@ -163,10 +168,15 @@ class Feed {
       throw const FormatException('Unsupported event feed');
     }
     return Feed(
-      (json['events'] as List)
-          .cast<Map<String, dynamic>>()
-          .map(Event.fromJson)
-          .toList(),
+      [
+        for (final row in (json['events'] as List).cast<Map<String, dynamic>>())
+          if (listedVenue(
+                row['venue'] as String,
+                address: row['address'] as String?,
+              )
+              case final venue?)
+            Event.fromJson({...row, 'venue': venue}),
+      ],
       DateTime.parse(json['generatedAt'] as String),
       (json['sources'] as List).cast<Map<String, dynamic>>(),
     );
@@ -180,6 +190,54 @@ class Feed {
     nextDay(today),
     (latest, event) => event.finalDay.isAfter(latest) ? event.finalDay : latest,
   );
+}
+
+List<String> rankedVenues(
+  Iterable<Event> events, {
+  required DateTime today,
+  Set<String> selected = const {},
+}) {
+  final venues = <String, ({String name, int size, int ticketed, int total})>{};
+  for (final event in events) {
+    if (event.finalDay.isBefore(today)) continue;
+    final name = listedVenue(event.venue, address: event.address);
+    if (name == null) continue;
+    final key = venueIdentity(name);
+    final previous = venues[key];
+    final hasPaidTickets =
+        event.availableTickets != null && event.admission != 'Free';
+    venues[key] = (
+      name: previous?.name ?? name,
+      size: previous?.size ?? estimatedVenueSize(name)?.index ?? -1,
+      ticketed: (previous?.ticketed ?? 0) + (hasPaidTickets ? 1 : 0),
+      total: (previous?.total ?? 0) + 1,
+    );
+  }
+  for (final value in selected) {
+    if (listedVenue(value) case final name?) {
+      venues.putIfAbsent(
+        venueIdentity(name),
+        () => (
+          name: name,
+          size: estimatedVenueSize(name)?.index ?? -1,
+          ticketed: 0,
+          total: 0,
+        ),
+      );
+    }
+  }
+  final ordered = venues.values.toList()
+    ..sort((a, b) {
+      final size = b.size.compareTo(a.size);
+      if (size != 0) return size;
+      final ticketed = b.ticketed.compareTo(a.ticketed);
+      if (ticketed != 0) return ticketed;
+      final total = b.total.compareTo(a.total);
+      return total == 0
+          ? a.name.toLowerCase().compareTo(b.name.toLowerCase())
+          : total;
+    });
+  return ordered.map((venue) => venue.name).toList();
 }
 
 List<MapEntry<DateTime, List<Event>>> groupEventDays(

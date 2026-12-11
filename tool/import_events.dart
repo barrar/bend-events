@@ -68,7 +68,7 @@ const sources = [
   ),
   Source(
     'midtown',
-    'Midtown Ballroom, Domino Room & Annex',
+    midtownComplexVenue,
     'https://midtownballroom.com/calendar',
     SourceFormat.midtown,
     address: '51 NW Greenwood Avenue, Bend, OR',
@@ -258,15 +258,27 @@ const sources = [
 typedef Json = Map<String, dynamic>;
 
 class CalendarImporter {
-  CalendarImporter(this.client, this.today, {this.concertModel});
+  CalendarImporter(
+    this.client,
+    this.today, {
+    this.concertModel,
+    this.pageCacheDirectory,
+  });
   final http.Client client;
   final DateTime today;
   final ReviewModel? concertModel;
+  final String? pageCacheDirectory;
 
   Future<String> fetch(Uri uri) async {
     if (uri.scheme != 'https') {
       throw const FormatException('Expected HTTPS source');
     }
+    final directory = pageCacheDirectory;
+    final path = directory == null
+        ? null
+        : '$directory/${sha256.convert(utf8.encode(uri.toString()))}.json';
+    final prior = path == null ? null : _readCachedJson(path);
+    final priorBody = prior is Json ? prior['body'] : null;
     final response = await client
         .get(
           uri,
@@ -274,13 +286,37 @@ class CalendarImporter {
             'Accept':
                 'text/html, application/json, text/calendar;q=0.9, */*;q=0.5',
             'User-Agent': 'BendEventsCalendar/1.0 (public event calendar)',
+            if (prior is Json && priorBody is String) ...{
+              if (prior['etag'] case final String etag) 'If-None-Match': etag,
+              if (prior['modified'] case final String modified)
+                'If-Modified-Since': modified,
+            },
           },
         )
         .timeout(const Duration(seconds: 16));
+    if (response.statusCode == 304 && priorBody is String) return priorBody;
     if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
       throw HttpException('HTTP ${response.statusCode}', uri: uri);
     }
-    return utf8.decode(response.bodyBytes, allowMalformed: true);
+    final body = utf8.decode(response.bodyBytes, allowMalformed: true);
+    if (path != null) {
+      final etag = response.headers['etag'];
+      final modified = response.headers['last-modified'];
+      final control = response.headers['cache-control']?.toLowerCase() ?? '';
+      if ((etag != null || modified != null) &&
+          !control.contains('no-store') &&
+          !control.contains('private') &&
+          response.bodyBytes.length <= 4 * 1024 * 1024) {
+        _writeFile(
+          path,
+          jsonEncode({'body': body, 'etag': etag, 'modified': modified}),
+        );
+      } else if (prior != null) {
+        final file = File(path);
+        if (file.existsSync()) file.deleteSync();
+      }
+    }
+    return body;
   }
 
   Future<List<Event>> read(Source source) async {
@@ -331,10 +367,13 @@ class CalendarImporter {
 Future<void> main(List<String> arguments) async {
   tz.initializeTimeZones();
   final reviewSnapshot = arguments.firstOrNull == '--review-snapshot';
-  final paths = reviewSnapshot ? arguments.skip(1).toList() : arguments;
+  final refresh = arguments.firstOrNull == '--refresh';
+  final paths = reviewSnapshot || refresh
+      ? arguments.skip(1).toList()
+      : arguments;
   if (paths.isNotEmpty && paths.length != 2) {
     stderr.writeln(
-      'Usage: dart run tool/import_events.dart [--review-snapshot] [feed-path snapshot-path]',
+      'Usage: dart run tool/import_events.dart [--review-snapshot | --refresh] [feed-path snapshot-path]',
     );
     exitCode = 64;
     return;
@@ -354,7 +393,11 @@ Future<void> main(List<String> arguments) async {
   final snapshot = <String, dynamic>{};
   var successes = 0;
   final client = http.Client();
-  final importer = CalendarImporter(client, today);
+  final importer = CalendarImporter(
+    client,
+    today,
+    pageCacheDirectory: '.cache/publisher-http.v1',
+  );
   try {
     for (var offset = 0; offset < sources.length; offset += 4) {
       final results = await Future.wait(
@@ -364,39 +407,59 @@ Future<void> main(List<String> arguments) async {
           var status = 'reference';
           if (source.format != SourceFormat.reference) {
             final prior = previous[source.id] as Json?;
+            final previousSuccess = parseInstant(prior?['lastSuccess']);
             final saved = (prior?['events'] as List? ?? const [])
                 .cast<Json>()
                 .map(Event.fromJson)
-                .where((event) => !event.finalDay.isBefore(today))
+                .where(
+                  (event) =>
+                      _retainSourceRecord(event, source.authority, today),
+                )
                 .toList();
-            if (reviewSnapshot) {
+            final recent =
+                !refresh &&
+                prior?['status'] == 'current' &&
+                previousSuccess != null &&
+                now.difference(previousSuccess) < const Duration(hours: 6);
+            if (reviewSnapshot || recent) {
               status =
                   prior?['status'] as String? ??
                   (prior == null ? 'unavailable' : 'stale');
               if (prior != null) {
-                lastSuccess = parseInstant(prior['lastSuccess']);
+                lastSuccess = previousSuccess;
                 records = saved;
               }
             } else {
               try {
                 records = await importer.read(source);
-                if (records.isEmpty && saved.isNotEmpty) {
+                final upcomingSaved = saved
+                    .where((event) => !event.finalDay.isBefore(today))
+                    .toList();
+                if (records.isEmpty && upcomingSaved.isNotEmpty) {
                   throw const FormatException(
                     'Expected events disappeared from the calendar',
                   );
                 }
-                if (publisherReadLooksIncomplete(records, saved)) {
+                if (publisherReadLooksIncomplete(records, upcomingSaved)) {
                   throw const FormatException(
                     'Publisher repeated pages and returned fewer distinct occurrences',
                   );
                 }
+                final readIds = records.map((event) => event.id).toSet();
+                records = [
+                  ...records,
+                  for (final event in saved)
+                    if (event.finalDay.isBefore(today) &&
+                        !readIds.contains(event.id))
+                      event,
+                ];
                 lastSuccess = now;
                 status = 'current';
               } catch (error) {
                 stderr.writeln('${source.name}: $error');
                 status = prior == null ? 'unavailable' : 'stale';
                 if (prior != null) {
-                  lastSuccess = parseInstant(prior['lastSuccess']);
+                  lastSuccess = previousSuccess;
                   records = saved;
                 }
               }
@@ -404,7 +467,12 @@ Future<void> main(List<String> arguments) async {
           }
           return (
             source,
-            records.where((e) => !e.finalDay.isBefore(today)).toList(),
+            records
+                .where(
+                  (event) =>
+                      _retainSourceRecord(event, source.authority, today),
+                )
+                .toList(),
             status,
             lastSuccess,
           );
@@ -412,12 +480,15 @@ Future<void> main(List<String> arguments) async {
       );
       for (final (source, records, status, lastSuccess) in results) {
         events.addAll(records.map((e) => (e, source.authority)));
+        final count = records
+            .where((event) => !event.finalDay.isBefore(today))
+            .length;
         health.add({
           'id': source.id,
           'name': source.name,
           'url': source.url,
           'status': status,
-          'count': records.length,
+          'count': count,
           if (lastSuccess != null) 'lastSuccess': lastSuccess.toIso8601String(),
         });
         if (lastSuccess != null) {
@@ -428,7 +499,7 @@ Future<void> main(List<String> arguments) async {
           };
         }
         if (status == 'current') successes++;
-        stdout.writeln('${source.name}: ${records.length} ($status)');
+        stdout.writeln('${source.name}: $count ($status)');
       }
     }
   } finally {
@@ -451,7 +522,21 @@ Future<void> main(List<String> arguments) async {
   if (!reviewSnapshot) _writeFile(snapshotPath, jsonEncode(snapshot));
   final List<Event> merged;
   try {
-    merged = await reviewCalendar(events);
+    final currentVenueCalendars = {
+      for (final source in sources)
+        if (source.authority >= 4 &&
+            source.venue != null &&
+            health.any(
+              (entry) =>
+                  entry['id'] == source.id && entry['status'] == 'current',
+            ))
+          Uri.parse(source.url).host.replaceFirst('www.', ''),
+    };
+    merged = await reviewCalendar(
+      events,
+      today: today,
+      currentVenueCalendars: currentVenueCalendars,
+    );
     if (merged.isEmpty ||
         merged.map((event) => event.id).toSet().length != merged.length) {
       throw const FormatException(
@@ -493,8 +578,19 @@ bool publisherReadLooksIncomplete(List<Event> fresh, List<Event> saved) {
 void _writeFile(String path, String data) {
   final file = File(path);
   file.parent.createSync(recursive: true);
-  File('$path.next').writeAsStringSync('$data\n');
-  File('$path.next').renameSync(file.path);
+  final pending = File('$path.$pid.next');
+  pending.writeAsStringSync('$data\n');
+  pending.renameSync(file.path);
+}
+
+Object? _readCachedJson(String path) {
+  try {
+    return jsonDecode(File(path).readAsStringSync());
+  } on FileSystemException {
+    return null;
+  } on FormatException {
+    return null;
+  }
 }
 
 String tidy(String? text) =>
@@ -715,12 +811,17 @@ Event? _event(
   List<String>? categories,
   bool routineOrPromotional = false,
 }) {
-  if (date == null || tidy(title).isEmpty || tidy(venue).isEmpty) return null;
+  if (date == null || tidy(title).isEmpty) return null;
   final sourceUrl = Uri.parse(source.url);
   final url = sourceUrl.resolve(href?.isNotEmpty == true ? href! : source.url);
   if (url.scheme != 'https' && url.scheme != 'http') return null;
+  final actualVenue = _resolveListingVenue(
+    tidy(venue),
+    url,
+    address: address ?? source.address,
+  );
+  if (actualVenue == null) return null;
   final ticketUrl = _ticketLink(sourceUrl, ticketHref);
-  final actualVenue = canonicalVenue(tidy(venue));
   final summary = tidy(publisherSummary);
   final endDay =
       lastDate ??
@@ -747,7 +848,10 @@ Event? _event(
     start: start,
     end: end,
     lastDate: endDay != null && endDay.isAfter(date) ? endDay : null,
-    address: address ?? source.address,
+    address:
+        address ??
+        source.address ??
+        (isAddressVenueLabel(venue) ? tidy(venue) : null),
     publisherSummary: summary.isEmpty ? null : _excerpt(summary, 450),
     price: price,
     admission: _admission(price),
@@ -833,7 +937,25 @@ String _occurrenceTitle(Event event) {
 String _sourceHost(Event event) =>
     (event.sourceUrls.firstOrNull ?? event.url).host.replaceFirst('www.', '');
 
+String? _bookingKey(Uri url) {
+  final host = url.host.replaceFirst('www.', '');
+  final path = url.path.replaceFirst(RegExp(r'/+$'), '');
+  final id = switch (host) {
+    'tixr.com' => RegExp(
+      r'^/groups/[^/]+/events/[^/]+-(\d+)$',
+    ).firstMatch(path)?[1],
+    'eventbrite.com' => RegExp(r'^/e/[^/]+-(\d+)$').firstMatch(path)?[1],
+    _ => null,
+  };
+  return id == null ? null : '$host/$id';
+}
+
+String? _eventBooking(Event event) =>
+    (event.ticketUrl == null ? null : _bookingKey(event.ticketUrl!)) ??
+    _bookingKey(event.url);
+
 String? _eventLink(Uri url) {
+  if (_bookingKey(url) case final booking?) return booking;
   final host = url.host.replaceFirst('www.', '');
   final path = url.path.replaceFirst(RegExp(r'/+$'), '');
   if (path.isEmpty ||
@@ -872,8 +994,43 @@ bool _sharesEventLink(Event a, Event b) {
 
 const _midtownRooms = {'Midtown Ballroom', 'Domino Room', 'The Annex'};
 const _concertAggregatorHosts = {'bandsintown.com', 'jambase.com'};
+const _localRoundupHost = 'bandsinbend.com';
+
+bool _midtownRoomAndComplex(String a, String b) =>
+    (a == midtownComplexVenue && _midtownRooms.contains(b)) ||
+    (b == midtownComplexVenue && _midtownRooms.contains(a));
+
+int? _startDifference(Event a, Event b) => a.start == null || b.start == null
+    ? null
+    : a.start!.difference(b.start!).inMinutes.abs();
+
+bool _differentSessions(Event a, Event b) {
+  if (a.venue != b.venue &&
+      _midtownRooms.contains(a.venue) &&
+      _midtownRooms.contains(b.venue)) {
+    return true;
+  }
+  final minutes = _startDifference(a, b);
+  if (minutes == null || minutes == 0) return false;
+  if (minutes > (a.doorTime != b.doorTime ? 180 : 120)) return true;
+  if (a.doorTime != b.doorTime) {
+    final doors = a.doorTime ? a : b;
+    final show = a.doorTime ? b : a;
+    if (show.start!.isBefore(doors.start!)) return true;
+  }
+  if (_sourceHost(a) != _sourceHost(b)) return false;
+  // An undated roundup link can report a shorter and a fuller bill.
+  if (_sourceHost(a) == _localRoundupHost &&
+      _eventLink(a.url) == null &&
+      _eventLink(b.url) == null &&
+      _occurrenceTitle(a) != _occurrenceTitle(b)) {
+    return false;
+  }
+  return a.doorTime == b.doorTime || !_sharesEventLink(a, b);
+}
 
 int _matchScore(Event a, Event b) {
+  if (_differentSessions(a, b)) return 0;
   final sameVenue = _normalized(a.venue) == _normalized(b.venue);
   final sourcesDiffer = _sourceHost(a) != _sourceHost(b);
   final aTitle = _occurrenceTitle(a);
@@ -884,10 +1041,11 @@ int _matchScore(Event a, Event b) {
   final bTime = b.start;
   final officialMidtown =
       sourcesDiffer &&
-      _midtownRooms.contains(a.venue) &&
-      _midtownRooms.contains(b.venue) &&
-      (_sourceHost(a) == 'midtownballroom.com' ||
-          _sourceHost(b) == 'midtownballroom.com');
+      _midtownRoomAndComplex(a.venue, b.venue) &&
+      ((_midtownRooms.contains(a.venue) &&
+              _sourceHost(a) == 'midtownballroom.com') ||
+          (_midtownRooms.contains(b.venue) &&
+              _sourceHost(b) == 'midtownballroom.com'));
   if (!sameVenue && !(officialMidtown && sameTitle)) return 0;
   if (a.allDay != b.allDay && (a.start != null || b.start != null)) return 0;
 
@@ -930,9 +1088,6 @@ int _matchScore(Event a, Event b) {
   }
   if (!sourcesDiffer) return 0;
   if (minutes <= 15 && (sameTitle || sameLink)) return 3;
-  if (minutes <= 60 && (officialMidtown || a.venue == 'Volcanic Theatre Pub')) {
-    return 2;
-  }
   if (minutes <= 30 && sameLink) return 2;
   return 0;
 }
@@ -941,6 +1096,15 @@ int _matchScore(Event a, Event b) {
 const _reviewedConcertTitles = {
   ('2026-12-10', 'Tower Theatre', 'jenner fox band john prine christmas'):
       'a john prine christmas with jenner fox band',
+  ('2026-12-10', 'The Commonwealth Pub', 'shine'): 'shineola singalong',
+  ('2026-12-12', 'On Tap', 'bill powers old growth'):
+      'live music with bill powers',
+  ('2026-12-12', 'On Tap', 'bill powers'): 'live music with bill powers',
+  (
+    '2026-12-11',
+    'TEAL Tea + Art Lounge',
+    'live music chiggi momo with joel chadd',
+  ): 'live music joel chadd with chiggi momo',
   ('2026-12-14', 'The Oxford Hotel', 'patrick lamb s holiday soul'):
       'holiday soul with patrick lamb',
   (
@@ -973,53 +1137,290 @@ const _reviewedTimeOverrides = <(String, String, String), (String, String?)>{
     '2026-12-12T04:00:00Z',
     null,
   ),
+  // TEAL's event page lists this concert from 7 to 9 PM.
+  (
+    '2026-12-11',
+    'live music joel chadd with chiggi momo',
+    'TEAL Tea + Art Lounge',
+  ): (
+    '2026-12-12T03:00:00Z',
+    '2026-12-12T05:00:00Z',
+  ),
+  ('2026-12-11', 'joel chadd with chiggi momo', 'TEAL Tea + Art Lounge'): (
+    '2026-12-12T03:00:00Z',
+    '2026-12-12T05:00:00Z',
+  ),
+  // Wanderlust Tours lists one 6:30 PM departure per night, Dec 11–13.
+  ('2026-12-11', 'geminids meteor shower at fort rock', 'Wanderlust Tours'): (
+    '2026-12-12T02:30:00Z',
+    '2026-12-12T07:00:00Z',
+  ),
+  ('2026-12-12', 'geminids meteor shower at fort rock', 'Wanderlust Tours'): (
+    '2026-12-13T02:30:00Z',
+    '2026-12-13T07:00:00Z',
+  ),
+  ('2026-12-13', 'geminids meteor shower at fort rock', 'Wanderlust Tours'): (
+    '2026-12-14T02:30:00Z',
+    '2026-12-14T07:00:00Z',
+  ),
+  // TEAL and the original workshop listing confirm these start and end times.
+  ('2026-12-13', 'book making', 'TEAL Tea + Art Lounge'): (
+    '2026-12-13T22:00:00Z',
+    '2026-12-13T23:30:00Z',
+  ),
+  ('2026-12-13', 'santa beer fused glass holiday ornaments', 'DIYcave'): (
+    '2026-12-13T19:00:00Z',
+    '2026-12-13T21:00:00Z',
+  ),
   ('2026-12-12', 'eric leadbetter band', 'Silver Moon Brewing'): (
     '2026-12-13T03:00:00Z',
     null,
   ),
+  ('2026-12-12', 'live music with bill powers', 'On Tap'): (
+    '2026-12-13T01:00:00Z',
+    '2026-12-13T03:00:00Z',
+  ),
+  ('2026-12-12', 'jeff miller the congregation', 'Domino Room'): (
+    '2026-12-13T04:00:00Z',
+    '2026-12-13T07:00:00Z',
+  ),
   ('2027-02-16', 'eddie 9v', 'Tower Theatre'): ('2027-02-17T03:30:00Z', null),
 };
 
-Event _canonicalOccurrence(Event event) {
+String? _resolveListingVenue(String value, Uri url, {String? address}) {
+  final venue = listedVenue(value, address: address);
+  if (venue != null) return venue;
+  // This publisher names the Lodge in the event description. The street
+  // address alone also appears on listings for other Riverhouse spaces.
+  if (_eventLink(url) == 'bendticket.com/e/new-years-eve-speakeasy-social' &&
+      RegExp(r'^3075 (?:n|north) (?:hwy|highway) 97\b')
+          .hasMatch(_normalized(address ?? value))) {
+    return 'Riverhouse Lodge';
+  }
+  return null;
+}
+
+Event? _canonicalOccurrence(Event event) {
   final day = dayKey(event.date);
   final title = _occurrenceTitle(event);
-  final venue = canonicalVenue(event.venue);
-  final time = _reviewedTimeOverrides[(day, title, venue)];
+  var venue = _resolveListingVenue(
+    event.venue,
+    event.url,
+    address: event.address,
+  );
+  if (venue == null) return null;
+  // The linked TEAL program is Friday, even though this syndication says Saturday.
+  final copiedJoelConcert =
+      day == '2026-12-12' &&
+      venue == 'TEAL Tea + Art Lounge' &&
+      _sourceHost(event) == 'bandsintown.com' &&
+      event.url.path.startsWith('/e/108875912-');
+  if (day == '2026-12-12' &&
+      title == 'jeff miller the congregation' &&
+      venue == midtownComplexVenue) {
+    venue = 'Domino Room';
+  }
+  // The calendar gives 8 PM doors. The ticket listing confirms a 9 PM show.
+  final dominoNewYears =
+      day == '2026-12-31' &&
+      (venue == 'Domino Room' || venue == midtownComplexVenue) &&
+      title.contains('the hasbens') &&
+      title.contains('call down thunder');
+  if (dominoNewYears) venue = 'Domino Room';
+  final ballroomListing =
+      venue == 'Midtown Ballroom' || venue == midtownComplexVenue;
+  final razaObrera =
+      day == '2026-12-18' &&
+      ballroomListing &&
+      (title.startsWith('raza obrera german vasquez') ||
+          title == 'la raza obrera' ||
+          event.url.path.startsWith('/e/1041087064-'));
+  final fishCelebration =
+      day == '2026-12-19' &&
+      ballroomListing &&
+      (title == 'mike fish celebration of life' ||
+          event.url.path.startsWith('/e/1041113759-'));
+  if (razaObrera || fishCelebration) venue = 'Midtown Ballroom';
+  final craftBazaar =
+      (day == '2026-12-12' || day == '2026-12-13') &&
+      (title == 'craft 0' || title == 'craft 0 holiday bazaar') &&
+      (venue == 'Mud Lake Studios' || venue == 'The Old Iron Works');
+  if (craftBazaar) venue = 'The Old Iron Works';
+  final billPowers =
+      day == '2026-12-12' &&
+      venue == 'On Tap' &&
+      title == 'live music with bill powers';
+  final time = switch (true) {
+    _ when dominoNewYears => ('2027-01-01T05:00:00Z', null),
+    _ when fishCelebration => ('2026-12-20T02:00:00Z', null),
+    _ => _reviewedTimeOverrides[(day, title, venue)],
+  };
+  final displayTitle = switch (true) {
+    _ when dominoNewYears => 'The Hasbens & Call Down Thunder – NYE Party',
+    _ when razaObrera =>
+      'Raza Obrera, German Vasquez, & mas at Midtown Ballroom',
+    _ when fishCelebration => 'Mike Fish Celebration of Life',
+    _
+        when day == '2026-12-10' &&
+            title == 'shineola singalong' &&
+            venue == 'The Commonwealth Pub' =>
+      'Shineola Singalong',
+    _
+        when copiedJoelConcert ||
+            (day == '2026-12-11' &&
+                venue == 'TEAL Tea + Art Lounge' &&
+                (title == 'live music joel chadd with chiggi momo' ||
+                    title == 'joel chadd with chiggi momo')) =>
+      'LIVE MUSIC: Joel Chadd with Chiggi Momo',
+    _ when billPowers => 'Live Music with Bill Powers',
+    _ when craftBazaar => 'Craft-O! Holiday Bazaar',
+    _ => event.title,
+  };
   final patagoniaPremiere =
       day == '2026-12-18' &&
       title == 'out there a snow film told in skintracks' &&
       venue == 'Patagonia Bend';
-  if (venue == event.venue && time == null && !patagoniaPremiere) return event;
+  if (venue == event.venue &&
+      displayTitle == event.title &&
+      !copiedJoelConcert &&
+      time == null &&
+      !patagoniaPremiere) {
+    return event;
+  }
   return Event.fromJson({
     ...event.toJson(),
+    'title': displayTitle,
     'venue': patagoniaPremiere ? 'Volcanic Theatre Pub' : venue,
+    if (isAddressVenueLabel(event.venue))
+      'address': event.address ?? event.venue,
+    if (dominoNewYears && event.start != DateTime.utc(2027, 1, 1, 5)) ...{
+      'end': null,
+      'lastDate': null,
+    },
+    if (billPowers) ...{
+      'url': 'https://www.ontapbend.com/calendar/events/2026/10/31/halloween-pre-funk-with-useta-do-eft7k-hdfwn-zk6l2',
+      'sourceUrls': {
+        ...event.sourceUrls.map((source) => source.toString()),
+        event.url.toString(),
+      }.toList(),
+    },
+    if (copiedJoelConcert) ...{
+      'date': '2026-12-11',
+      'start': '2026-12-12T03:00:00Z',
+      'end': '2026-12-12T05:00:00Z',
+      'lastDate': null,
+      'allDay': false,
+      'doorTime': false,
+    },
     if (patagoniaPremiere) ...{'doorTime': true, 'address': null},
     if (time != null) ...{
       'start': time.$1,
       if (time.$2 != null) 'end': time.$2,
-      'doorTime': false,
+      'doorTime': fishCelebration,
+      'allDay': false,
     },
   });
 }
 
-List<(Event, int)> _mergeListings(Iterable<(Event, int)> records) {
-  final ordered =
-      [
-        for (final (event, authority) in records)
-          (_canonicalOccurrence(event), authority),
-      ]..sort((a, b) {
-        final byPrecision = (b.$1.start != null ? 1 : 0).compareTo(
-          a.$1.start != null ? 1 : 0,
-        );
-        return byPrecision == 0 ? b.$2.compareTo(a.$2) : byPrecision;
-      });
-  final buckets = <DateTime, List<(Event, int)>>{};
+typedef _Listing = (Event event, int authority);
+
+bool _isBookingAnchor(Event event, int authority) =>
+    authority >= 3 &&
+    !event.recurring &&
+    !event.allDay &&
+    event.date == event.finalDay &&
+    event.start != null &&
+    _eventBooking(event) != null;
+
+bool _retainSourceRecord(Event event, int authority, DateTime today) =>
+    !event.finalDay.isBefore(today) ||
+    (_isBookingAnchor(event, authority) && nextDay(event.date) == today);
+
+List<_Listing> _resolveBookingDates(List<_Listing> records) {
+  final bookings = <String, List<Event>>{};
+  for (final (event, authority) in records) {
+    if (_isBookingAnchor(event, authority)) {
+      bookings.putIfAbsent(_eventBooking(event)!, () => []).add(event);
+    }
+  }
+  return records.map((record) {
+    final (event, authority) = record;
+    if (authority >= 3 ||
+        !_concertAggregatorHosts.contains(_sourceHost(event)) ||
+        event.recurring ||
+        event.allDay ||
+        event.date != event.finalDay) {
+      return record;
+    }
+    final nearby = bookings[_eventBooking(event)]
+        ?.where(
+          (anchor) =>
+              venueIdentity(anchor.venue) == venueIdentity(event.venue) &&
+              anchor.date.difference(event.date).inDays.abs() <= 1,
+        )
+        .toList();
+    if (nearby == null ||
+        nearby.isEmpty ||
+        nearby.map((anchor) => (anchor.date, anchor.start)).toSet().length !=
+            1) {
+      return record;
+    }
+    final anchor = nearby.first;
+    final artist = _occurrenceTitle(event);
+    final appearsInBill =
+        artist.length >= 4 &&
+        ' ${_occurrenceTitle(anchor)} '.contains(' $artist ');
+    if (anchor.date == event.date ||
+        (!appearsInBill && !_sharesProgramName(anchor, event))) {
+      return record;
+    }
+    return (
+      Event.fromJson({
+        ...event.toJson(),
+        'date': dayKey(anchor.date),
+        'start': anchor.start!.toIso8601String(),
+        'doorTime': anchor.doorTime,
+        'lastDate': null,
+        'end': null,
+        'status': anchor.status,
+      }),
+      authority,
+    );
+  }).toList();
+}
+
+List<List<_Listing>> _groupListings(
+  Iterable<_Listing> records, {
+  DateTime? today,
+}) {
+  final normalized = <_Listing>[
+    for (final (event, authority) in records)
+      if (!(dayKey(event.date) == '2026-12-14' &&
+          event.venue == 'Wanderlust Tours' &&
+          _occurrenceTitle(event) == 'geminids meteor shower at fort rock'))
+        if (_canonicalOccurrence(event) case final corrected?)
+          (corrected, authority),
+  ];
+  final ordered = _resolveBookingDates(normalized)
+    ..removeWhere(
+      (record) => today != null && record.$1.finalDay.isBefore(today),
+    )
+    ..sort((a, b) {
+      final byPrecision = (b.$1.start != null ? 1 : 0).compareTo(
+        a.$1.start != null ? 1 : 0,
+      );
+      return byPrecision == 0 ? b.$2.compareTo(a.$2) : byPrecision;
+    });
+  final buckets = <DateTime, List<List<_Listing>>>{};
   for (final (event, authority) in ordered) {
     final bucket = buckets.putIfAbsent(event.date, () => []);
     var best = 0;
     final matches = <int>[];
     for (var i = 0; i < bucket.length; i++) {
-      final score = _matchScore(bucket[i].$1, event);
+      // A listing may join only if it matches every original member.
+      final scores = bucket[i].map((member) => _matchScore(member.$1, event));
+      if (scores.contains(0)) continue;
+      final score = scores.reduce((a, b) => a > b ? a : b);
       if (score == 0 || score < best) continue;
       if (score > best) matches.clear();
       best = score;
@@ -1028,28 +1429,69 @@ List<(Event, int)> _mergeListings(Iterable<(Event, int)> records) {
     if (matches.length != 1) {
       // A generic time-TBA listing can cover multiple confirmed performances.
       if (!(event.start == null && matches.length > 1)) {
-        bucket.add((event, authority));
+        bucket.add([(event, authority)]);
       }
       continue;
     }
-    final index = matches.single;
-    bucket[index] = _combineListings(bucket[index], (event, authority));
+    bucket[matches.single].add((event, authority));
   }
   return buckets.values.expand((list) => list).toList();
 }
 
-(Event, int) _combineListings((Event, int) first, (Event, int) second) {
-  final (existing, existingAuthority) = first;
-  final (event, authority) = second;
-  final (primary, secondary) = authority > existingAuthority
-      ? (event, existing)
-      : (existing, event);
-  final timed =
-      primary.start == null ||
-          (primary.doorTime && !secondary.doorTime && secondary.start != null)
-      ? secondary
-      : primary;
-  final kinds = {...primary.categories, ...secondary.categories};
+_Listing _selectListing(Iterable<_Listing> group) {
+  final ordered = group.toList()
+    ..sort((a, b) {
+      final byAuthority = b.$2.compareTo(a.$2);
+      if (byAuthority != 0) return byAuthority;
+      final byPage = (_eventLink(b.$1.url) != null ? 1 : 0).compareTo(
+        _eventLink(a.$1.url) != null ? 1 : 0,
+      );
+      return byPage == 0 ? a.$1.id.compareTo(b.$1.id) : byPage;
+    });
+  if (ordered.length == 1) return ordered.single;
+  final (primary, authority) = ordered.first;
+  final events = ordered.map((record) => record.$1).toList();
+  final venue = events.firstWhere(
+    (event) => !_genericVenue(event.venue),
+    orElse: () => primary,
+  );
+  final timed = ordered.where((record) => record.$1.start != null).toList();
+  final confirmations = <(DateTime, bool), Set<String>>{};
+  for (final (event, _) in timed) {
+    confirmations
+        .putIfAbsent((event.start!, event.doorTime), () => {})
+        .add(_sourceHost(event));
+  }
+  int votes(Event event) =>
+      confirmations[(event.start!, event.doorTime)]!.length;
+  timed.sort((a, b) {
+    final byAuthority = b.$2.compareTo(a.$2);
+    if (byAuthority != 0) return byAuthority;
+    final byVotes = votes(b.$1).compareTo(votes(a.$1));
+    return byVotes == 0
+        ? ordered.indexOf(a).compareTo(ordered.indexOf(b))
+        : byVotes;
+  });
+  final doors = timed.where((record) => record.$1.doorTime).firstOrNull;
+  final show = timed.where((record) {
+    final (event, sourceAuthority) = record;
+    if (event.doorTime) return false;
+    // A syndicator can repeat the venue's doors time without the doors label.
+    return doors == null ||
+        sourceAuthority >= doors.$2 ||
+        event.start!.isAfter(doors.$1.start!);
+  }).firstOrNull;
+  final actual = (show ?? doors)?.$1;
+  final end = events
+      .where(
+        (event) =>
+            event.start == actual?.start &&
+            event.end != null &&
+            (actual == null || event.end!.isAfter(actual.start!)),
+      )
+      .firstOrNull
+      ?.end;
+  final kinds = {for (final event in events) ...event.categories};
   if (kinds.length > 1) kinds.remove('Other');
   if (primary.categories.first == 'Comedy' &&
       !primary.categories.contains('Live music')) {
@@ -1059,38 +1501,64 @@ List<(Event, int)> _mergeListings(Iterable<(Event, int)> records) {
     Event(
       id: primary.id,
       title: primary.title,
-      venue: primary.venue,
+      venue: venue.venue,
       date: primary.date,
       categories: kinds.toList(),
       url: primary.url,
-      ticketUrl: primary.ticketUrl ?? secondary.ticketUrl,
-      start: timed.start,
-      end: timed.end ?? primary.end ?? secondary.end,
-      lastDate: timed.lastDate ?? primary.lastDate ?? secondary.lastDate,
-      allDay: timed.start == null && (primary.allDay || secondary.allDay),
-      price: primary.price ?? secondary.price,
-      admission: primary.admission == 'Unknown'
-          ? secondary.admission
-          : primary.admission,
-      status: primary.status == 'Scheduled' ? secondary.status : primary.status,
+      ticketUrl: events.map((event) => event.ticketUrl).nonNulls.firstOrNull,
+      start: actual?.start,
+      end: end,
+      lastDate:
+          actual?.lastDate ??
+          events.map((event) => event.lastDate).nonNulls.firstOrNull,
+      allDay: actual == null && events.any((event) => event.allDay),
+      price: events.map((event) => event.price).nonNulls.firstOrNull,
+      admission: events
+          .map((event) => event.admission)
+          .firstWhere(
+            (admission) => admission != 'Unknown',
+            orElse: () => 'Unknown',
+          ),
+      status: events
+          .map((event) => event.status)
+          .firstWhere(
+            (status) => status != 'Scheduled',
+            orElse: () => 'Scheduled',
+          ),
       sourceUrls: {
         ...primary.sourceUrls,
-        secondary.url,
-        ...secondary.sourceUrls,
+        for (final event in events.skip(1)) ...[event.url, ...event.sourceUrls],
       }.toList(),
-      address: primary.address ?? secondary.address,
-      publisherSummary: primary.publisherSummary ?? secondary.publisherSummary,
-      doorTime: timed.doorTime,
-      recurring: primary.recurring || secondary.recurring,
-      routineOrPromotional:
-          primary.routineOrPromotional || secondary.routineOrPromotional,
+      address: events
+          .where((event) => event.venue == venue.venue)
+          .map((event) => event.address)
+          .nonNulls
+          .firstOrNull,
+      publisherSummary: events
+          .map((event) => event.publisherSummary)
+          .nonNulls
+          .firstOrNull,
+      doorTime: actual?.doorTime ?? false,
+      recurring: events.any((event) => event.recurring),
+      routineOrPromotional: events.any((event) => event.routineOrPromotional),
     ),
-    authority > existingAuthority ? authority : existingAuthority,
+    authority,
   );
 }
 
+bool _genericVenue(String venue) =>
+    venue == midtownComplexVenue ||
+    const {
+      'bend',
+      'bend oregon',
+      'tba',
+      'venue tba',
+    }.contains(_normalized(venue));
+
 List<Event> mergeEvents(Iterable<(Event, int)> records) => _sortCalendar(
-  _classifyListings(_mergeListings(records).map((entry) => entry.$1)),
+  _classifyListings(
+    _groupListings(records).map((group) => _selectListing(group).$1),
+  ),
 );
 
 List<Event> _sortCalendar(List<Event> merged) {

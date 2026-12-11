@@ -5,7 +5,8 @@ Bend Events is a web calendar for public events in Bend, Oregon. It collects lis
 ## Using the calendar
 
 - Browse from today in Bend local time, or pick an inclusive date range. Only dates with matching events appear.
-- Search by title or venue. Combine search with a category, multiple venues, and an admission filter. Filter selections travel with the page URL.
+- Search by title or venue. The venue picker lists larger venues first, then ranks venues of a similar size by upcoming ticketed listings. Combine venue selections with category, minimum size, and admission filters. Filter selections travel with the page URL.
+- Live music listings show a best-fit genre when the importer can identify one.
 - Keep the default curated view or turn on **Show everyday listings** to include routine promotions, standard sports watch parties, and evergreen activities. **Hide recurring events** is a separate filter.
 - Open the event publisher for details or follow the ticket link when available. The calendar displays published prices or identifies missing pricing when a ticket link is available.
 - Open **Sources** to see the last refresh and each publisher’s coverage. The calendar covers the public sources the importer can access. Additional listings may be available directly from venues or publishers.

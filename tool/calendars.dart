@@ -742,6 +742,8 @@ Future<List<Event>> _commonwealth(
     );
     if (date == null || url == null) return <Event>[];
     DateTime? start;
+    DateTime? end;
+    String? summary;
     try {
       final detail = html.parse(await importer.fetch(uri.resolve(url)));
       final structured = schemaEvents(source, detail);
@@ -754,6 +756,25 @@ Future<List<Event>> _commonwealth(
           date,
           _text(fields, '.event_time, .start_time, .event_start_time'),
         );
+        final details = fields.querySelector('.ife_eventmeta .details');
+        final timeLabel = details
+            ?.querySelectorAll('strong')
+            .where((label) => tidy(label.text).toLowerCase() == 'time:')
+            .firstOrNull;
+        final times = timeLabel?.nextElementSibling?.text.split(
+          RegExp(r'\s*[-–]\s*'),
+        );
+        start ??= _clock(date, times?.firstOrNull ?? '');
+        end = _clock(date, times?.skip(1).firstOrNull ?? '');
+        if (end != null && start != null && end.isBefore(start)) {
+          end = _clock(nextDay(date), times?.skip(1).firstOrNull ?? '');
+        }
+        summary = fields
+            .querySelector('.page-content')
+            ?.children
+            .where((child) => child.localName == 'p')
+            .map((paragraph) => tidy(paragraph.text))
+            .join(' ');
       }
     } on Exception {
       /* Calendar still confirms the date. */
@@ -765,6 +786,8 @@ Future<List<Event>> _commonwealth(
       date: date,
       href: url,
       start: start,
+      end: end,
+      publisherSummary: summary,
       status: _status(title),
     );
     return [?event];

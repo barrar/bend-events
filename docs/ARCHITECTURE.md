@@ -49,6 +49,7 @@ The feed is served at `/data/events.v1.json`. The top level has `version`, `gene
 | Timing | `date` and inclusive `lastDate` are `YYYY-MM-DD` in Bend. `start` and `end` are UTC timestamps. The `doorTime` flag identifies a doors time. The client displays local time using `America/Los_Angeles`, including daylight saving changes. |
 | Tickets | `ticketUrl`, `admission`, `price`, and `status` when supplied. Admission can be Free, Paid, or Unknown. Ticket actions are shown for scheduled events with a valid HTTPS ticket link. |
 | Visibility | `recurring` and `routineOrPromotional` are independent flags. Missing flags default to false. |
+| Genre | `genre` is an optional best-fit label for live music. The app shows it on the event card and in the details. |
 | Source health | Each source reports its ID, name, URL, status, and occurrence count. `lastSuccess` is present when a successful fetch is known. |
 
 An occurrence spanning multiple days appears on each matching day in its range. The app groups matches in chronological order and omits empty dates. Imports sort upcoming occurrences by date and time, with title as a tie-breaker.
@@ -63,6 +64,7 @@ An occurrence spanning multiple days appears on each matching day in its range. 
 | `from` and `through` | Inclusive Bend dates in `YYYY-MM-DD` format. |
 | `category` | One category name such as `Live music` or `Comedy`. |
 | `venue` | Venue name. Repeat this parameter to select multiple venues. |
+| `minVenueSize` | `small`, `medium`, or `large`. Omit for any size. |
 | `price` | `Free`, `Paid`, or `Unknown`. |
 | `showEveryday` | Set to `1` to include everyday listings. |
 | `hideRecurring` | Set to `1` to exclude recurring listings. |
@@ -70,5 +72,5 @@ An occurrence spanning multiple days appears on each matching day in its range. 
 ## Change a publisher or rule
 
 - Update the registry in `tool/import_events.dart`. Reuse an existing parser when the calendar format matches. Set the source authority based on whether the publisher is an organizer, ticket seller, or aggregator.
-- Update `tool/calendars.dart` for source-specific parsing and `lib/venues.dart` for confirmed venue aliases. Review an overlapping listing against an official source when you change matching logic.
+- Update `tool/calendars.dart` for source-specific parsing and `lib/venues.dart` for confirmed venue aliases and estimated room sizes. Review an overlapping listing against an official source when you change matching logic.
 - Run `flutter test` and refresh the feed. Compare source counts and inspect examples for dates, distinct showtimes, ticket links, and everyday visibility before deployment.

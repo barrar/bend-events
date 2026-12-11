@@ -86,6 +86,7 @@ class _CalendarPageState extends State<_CalendarPage>
   DateTimeRange<DateTime>? _dateRange;
   String _category = 'All events';
   Set<String> _selectedVenues = {};
+  VenueSize? _minimumVenueSize;
   String _admission = 'Any price';
   bool _hideRecurring = false;
   bool _showEveryday = false;
@@ -175,9 +176,10 @@ class _CalendarPageState extends State<_CalendarPage>
     final category = query['category'];
     _category = categories.contains(category) ? category! : 'All events';
     _selectedVenues = {
-      for (final venue in Uri.base.queryParametersAll['venue'] ?? const [])
-        if (venue.isNotEmpty) canonicalVenue(venue),
+      for (final value in Uri.base.queryParametersAll['venue'] ?? const [])
+        ?listedVenue(value),
     };
+    _minimumVenueSize = VenueSize.values.asNameMap()[query['minVenueSize']];
     final price = query['price'];
     _admission = ['Free', 'Paid', 'Unknown'].contains(price)
         ? price!
@@ -196,6 +198,7 @@ class _CalendarPageState extends State<_CalendarPage>
       if (_search.text.trim().isNotEmpty) 'q': _search.text.trim(),
       if (_category != 'All events') 'category': _category,
       if (_selectedVenues.isNotEmpty) 'venue': _selectedVenues.toList()..sort(),
+      if (_minimumVenueSize case final size?) 'minVenueSize': size.name,
       if (_admission != 'Any price') 'price': _admission,
       if (_hideRecurring) 'hideRecurring': '1',
       if (_showEveryday) 'showEveryday': '1',
@@ -215,6 +218,7 @@ class _CalendarPageState extends State<_CalendarPage>
     _search.clear();
     _category = 'All events';
     _selectedVenues = {};
+    _minimumVenueSize = null;
     _admission = 'Any price';
     _dateRange = null;
     _hideRecurring = false;
@@ -223,6 +227,7 @@ class _CalendarPageState extends State<_CalendarPage>
 
   List<Event> _filtered({bool includeEveryday = false}) {
     final search = _search.text.trim().toLowerCase();
+    final venueKeys = _selectedVenues.map(venueIdentity).toSet();
     return (_feed?.events ?? const <Event>[])
         .where(
           (event) =>
@@ -233,8 +238,9 @@ class _CalendarPageState extends State<_CalendarPage>
                   !event.routineOrPromotional) &&
               (_category == 'All events' ||
                   event.categories.contains(_category)) &&
-              (_selectedVenues.isEmpty ||
-                  _selectedVenues.contains(event.venue)) &&
+              (venueKeys.isEmpty ||
+                  venueKeys.contains(venueIdentity(event.venue))) &&
+              meetsVenueMinimum(event.venue, _minimumVenueSize) &&
               (_admission == 'Any price' || event.admission == _admission) &&
               (search.isEmpty ||
                   '${event.title} ${event.venue}'.toLowerCase().contains(
@@ -244,8 +250,12 @@ class _CalendarPageState extends State<_CalendarPage>
         .toList();
   }
 
-  Future<void> _pickVenues(List<String> venues) async {
-    final choices = {...venues, ..._selectedVenues}.toList()..sort();
+  Future<void> _pickVenues() async {
+    final choices = rankedVenues(
+      _feed?.events ?? const [],
+      today: _today,
+      selected: _selectedVenues,
+    );
     final selected = await showDialog<Set<String>>(
       context: context,
       builder: (context) => _VenuePicker(choices, _selectedVenues),
@@ -358,74 +368,77 @@ class _CalendarPageState extends State<_CalendarPage>
     final price = event.priceLabel;
     showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(event.title),
-        content: SizedBox(
-          width: 420,
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(DateFormat('EEEE, MMMM d, y').format(day)),
-                Text(
-                  '${event.doorTime && day == event.date ? 'Doors at ' : ''}${event.timeLabel(day)}',
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  event.venue,
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                if (event.address != null) Text(event.address!),
-                if (price != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 6),
-                    child: Text(
-                      price,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                if (event.status != 'Scheduled')
+      builder: (context) => SelectionArea(
+        child: AlertDialog(
+          title: Text(event.title),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(DateFormat('EEEE, MMMM d, y').format(day)),
                   Text(
-                    event.status,
-                    style: const TextStyle(color: Color(0xff9c3b23)),
+                    '${event.doorTime && day == event.date ? 'Doors at ' : ''}${event.timeLabel(day)}',
                   ),
-                for (final url
-                    in event.sourceUrls
-                        .where((url) => url != event.url && url != ticket)
-                        .take(5))
-                  TextButton(
-                    onPressed: () => _open(url),
-                    child: Text(url.host.replaceFirst('www.', '')),
+                  const SizedBox(height: 14),
+                  Text(
+                    event.venue,
+                    style: const TextStyle(fontWeight: FontWeight.bold),
                   ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Close'),
-          ),
-          if (ticket == null)
-            FilledButton.icon(
-              onPressed: () => _open(event.url),
-              icon: const Icon(Icons.north_east_rounded, size: 16),
-              label: const Text('Original listing'),
-            )
-          else ...[
-            if (ticket != event.url)
-              TextButton(
-                onPressed: () => _open(event.url),
-                child: const Text('Original listing'),
+                  if (event.address != null) Text(event.address!),
+                  if (event.genre != null) Text(event.genre!),
+                  if (price != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        price,
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  if (event.status != 'Scheduled')
+                    Text(
+                      event.status,
+                      style: const TextStyle(color: Color(0xff9c3b23)),
+                    ),
+                  for (final url
+                      in event.sourceUrls
+                          .where((url) => url != event.url && url != ticket)
+                          .take(5))
+                    TextButton(
+                      onPressed: () => _open(url),
+                      child: Text(url.host.replaceFirst('www.', '')),
+                    ),
+                ],
               ),
-            FilledButton.icon(
-              onPressed: () => _open(ticket),
-              icon: const Icon(Icons.north_east_rounded, size: 16),
-              label: Text(event.ticketLabel),
             ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Close'),
+            ),
+            if (ticket == null)
+              FilledButton.icon(
+                onPressed: () => _open(event.url),
+                icon: const Icon(Icons.north_east_rounded, size: 16),
+                label: const Text('Original listing'),
+              )
+            else ...[
+              if (ticket != event.url)
+                TextButton(
+                  onPressed: () => _open(event.url),
+                  child: const Text('Original listing'),
+                ),
+              FilledButton.icon(
+                onPressed: () => _open(ticket),
+                icon: const Icon(Icons.north_east_rounded, size: 16),
+                label: Text(event.ticketLabel),
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }
@@ -448,16 +461,10 @@ class _CalendarPageState extends State<_CalendarPage>
       firstDay: _firstDay,
       lastDay: _dateRange?.end,
     );
-    final venues =
-        (feed?.events ?? const <Event>[])
-            .where((event) => !event.finalDay.isBefore(_today))
-            .map((event) => event.venue)
-            .toSet()
-            .toList()
-          ..sort();
     final filtersActive =
         _category != 'All events' ||
         _selectedVenues.isNotEmpty ||
+        _minimumVenueSize != null ||
         _admission != 'Any price' ||
         _dateRange != null ||
         _hideRecurring ||
@@ -484,7 +491,7 @@ class _CalendarPageState extends State<_CalendarPage>
                   children: [
                     _hero(narrow),
                     const SizedBox(height: 24),
-                    _controls(venues, filtersActive),
+                    _controls(filtersActive),
                     const SizedBox(height: 25),
                     if (hasDelayedSources ||
                         (feed != null &&
@@ -702,7 +709,7 @@ class _CalendarPageState extends State<_CalendarPage>
     ),
   );
 
-  Widget _controls(List<String> venues, bool filtersActive) {
+  Widget _controls(bool filtersActive) {
     final range = _dateRange;
     final venueCount = _selectedVenues.length;
     final venueName = switch (venueCount) {
@@ -740,7 +747,7 @@ class _CalendarPageState extends State<_CalendarPage>
       value: venueName,
       icon: Icons.place_outlined,
       active: venueCount > 0,
-      onPressed: () => _pickVenues(venues),
+      onPressed: _pickVenues,
     );
     final admission = PopupMenuButton<String>(
       tooltip: 'Filter by price',
@@ -760,6 +767,42 @@ class _CalendarPageState extends State<_CalendarPage>
         active: _admission != 'Any price',
       ),
     );
+    const sizes = {
+      'any': 'Any size',
+      'small': 'Small or larger',
+      'medium': 'Medium or larger',
+      'large': 'Large only',
+    };
+    final sizeSelection = _minimumVenueSize?.name ?? 'any';
+    final venueSizeControl = PopupMenuButton<String>(
+      tooltip: 'Filter by estimated venue size',
+      onSelected: (value) => _change(
+        () => _minimumVenueSize = VenueSize.values.asNameMap()[value],
+      ),
+      itemBuilder: (context) => [
+        for (final option in sizes.entries)
+          CheckedPopupMenuItem(
+            value: option.key,
+            checked: option.key == sizeSelection,
+            child: Text(option.value),
+          ),
+      ],
+      child: _filterField(
+        label: 'Minimum venue size',
+        value: sizes[sizeSelection]!,
+        icon: Icons.groups_outlined,
+        active: _minimumVenueSize != null,
+      ),
+    );
+    Widget selectorRow(List<Widget> controls) => Row(
+      children: [
+        for (final (index, control) in controls.indexed) ...[
+          if (index > 0) const SizedBox(width: 7),
+          Expanded(child: control),
+        ],
+      ],
+    );
+    final selectors = [dateControl, venueControl, venueSizeControl, admission];
 
     return Container(
       padding: const EdgeInsets.fromLTRB(17, 12, 17, 13),
@@ -796,26 +839,27 @@ class _CalendarPageState extends State<_CalendarPage>
           const SizedBox(height: 7),
           LayoutBuilder(
             builder: (context, box) {
-              final selectors = Row(
-                children: [
-                  Expanded(child: dateControl),
-                  const SizedBox(width: 7),
-                  Expanded(child: venueControl),
-                  const SizedBox(width: 7),
-                  Expanded(child: admission),
-                ],
-              );
-              if (box.maxWidth >= 780) {
+              if (box.maxWidth >= 1000) {
                 return Row(
                   children: [
-                    Expanded(flex: 4, child: search),
+                    Expanded(flex: 3, child: search),
                     const SizedBox(width: 10),
-                    Expanded(flex: 6, child: selectors),
+                    Expanded(flex: 7, child: selectorRow(selectors)),
                   ],
                 );
               }
               return Column(
-                children: [search, const SizedBox(height: 9), selectors],
+                children: [
+                  search,
+                  const SizedBox(height: 9),
+                  if (box.maxWidth >= 590)
+                    selectorRow(selectors)
+                  else ...[
+                    selectorRow([dateControl, venueControl]),
+                    const SizedBox(height: 7),
+                    selectorRow([venueSizeControl, admission]),
+                  ],
+                ],
               );
             },
           ),
@@ -1114,7 +1158,7 @@ class _CalendarPageState extends State<_CalendarPage>
       ),
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
       child: Text(
-        kind,
+        event.genre ?? kind,
         style: const TextStyle(
           fontSize: 11,
           color: _ink,
@@ -1288,13 +1332,20 @@ class _VenuePicker extends StatefulWidget {
 }
 
 class _VenuePickerState extends State<_VenuePicker> {
-  late final _selection = {...widget.selected};
+  late final _selection = _initialSelection();
   String _search = '';
+
+  Set<String> _initialSelection() {
+    final keys = widget.selected.map(venueIdentity).toSet();
+    return widget.venues
+        .where((venue) => keys.contains(venueIdentity(venue)))
+        .toSet();
+  }
 
   @override
   Widget build(BuildContext context) {
     final matches = widget.venues
-        .where((venue) => venue.toLowerCase().contains(_search))
+        .where((venue) => venueIdentity(venue).contains(_search))
         .toList();
     return AlertDialog(
       title: const Text('Filter by venue'),
@@ -1309,7 +1360,7 @@ class _VenuePickerState extends State<_VenuePicker> {
                 prefixIcon: Icon(Icons.search_rounded),
               ),
               onChanged: (value) =>
-                  setState(() => _search = value.trim().toLowerCase()),
+                  setState(() => _search = venueIdentity(value)),
             ),
             const SizedBox(height: 8),
             Expanded(

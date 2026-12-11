@@ -38,6 +38,8 @@ Check a known duplicate, a pair of distinct showtimes, a categorized event, a ro
 
 Run the importer, review the source results, and rebuild and deploy the web directory. Browsers pick up the published snapshot when they load the calendar. There is no scheduled import or GitHub-triggered deployment in the current setup.
 
+A normal refresh reuses each successful publisher snapshot for six hours. For a fresh publisher check, run `dart run tool/import_events.dart --refresh`. Publishers that support HTTP validation can return `304` so the importer reuses the cached body in `.cache/publisher-http.v1/`. `--review-snapshot` skips publisher requests entirely.
+
 The importer takes optional feed and snapshot paths as a pair. Pass temporary paths to review a refresh. Copy the current source snapshot to the temporary path first if the review should use the latest saved publisher records as fallback.
 
 ```sh
@@ -50,9 +52,9 @@ To repeat deduplication and categorization on the captured listings, run this co
 dart run tool/import_events.dart --review-snapshot /tmp/bend-events-review.json /tmp/bend-events-sources.json
 ```
 
-Workers AI uses `@cf/mistralai/mistral-small-3.1-24b-instruct` through `cf ai run`. Keep `.cache/concert-ai.v1/` and `.cache/calendar-ai.v1/` between runs to reuse reviews for identical batches. Bandsintown and JamBase fall back to their last source snapshots when concert extraction fails. An incomplete duplicate or category review stops publication and preserves the previous feed. [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+Workers AI uses `@cf/google/gemma-4-26b-a4b-it` through `cf ai run`. The request sets `chat_template_kwargs.enable_thinking` to `false` so the output budget goes to JSON reviews. Keep `.cache/ai-evidence.v1/` to reuse individual extraction, duplicate, category, and genre decisions when the model, prompt, and evidence match. A changed listing can be reviewed independently of the rest of its previous batch. `.cache/concert-ai.v1/` and `.cache/calendar-ai.v1/` also retain exact batch responses and prepared requests. Bandsintown and JamBase fall back to their last source snapshots when concert extraction fails. [Gemma model](https://developers.cloudflare.com/workers-ai/models/gemma-4-26b-a4b-it/)
 
-To use a connected Cloudflare API session, set `BEND_EVENTS_AI_PREPARE=1` and run the importer against temporary feed and snapshot paths. It writes missing `<hash>.request.json` files in the concert cache and the duplicate and classification subdirectories of the calendar cache. Submit the requests for the pending stage and save each model response object as the corresponding `<hash>.json`. Run collection again after filling missing concert responses so the snapshot includes those newly parsed listings. For the later review stages, rerun with `--review-snapshot` to reuse the captured records. Keep the prepare flag while exporting requests, then remove it to finish generating the feed. Cached responses go through the same validation.
+To use a connected Cloudflare API session, set `BEND_EVENTS_AI_PREPARE=1` and run the importer against temporary feed and snapshot paths. It writes missing `<hash>.request.json` files in the concert cache and the duplicate, classification, and genre subdirectories of the calendar cache. Submit the requests for the pending stage and save each model response object as the corresponding `<hash>.json`. Run collection again after filling missing concert responses so the snapshot includes those newly parsed listings. For the later review stages, rerun with `--review-snapshot` to reuse the captured records. Keep the prepare flag while exporting requests, then remove it to finish generating the feed. Cached responses go through the same validation.
 
 | Source status | Meaning |
 | --- | --- |
